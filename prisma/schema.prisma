@@ -142,6 +142,7 @@ model User {
   attendanceExempt   Boolean   @default(false) @map("attendance_exempt")
   permissions        Json?     @default("[]") @map("permissions")
   rosterOffDays      Json?     @default("[]") @map("roster_off_days")
+  workMode           String    @default("OFFICE") @map("work_mode") @db.VarChar(20) // OFFICE | REMOTE (Work From Home)
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
@@ -321,6 +322,10 @@ model LeaveRequest {
   deptHeadStatus String?     @default("PENDING") @map("dept_head_status") // PENDING, APPROVED, REJECTED
   deptHeadActionedAt DateTime? @map("dept_head_actioned_at")
   deptHeadNote   String?     @map("dept_head_note") @db.Text
+  leaveDates     Json?       @map("leave_dates") // Specific non-contiguous dates ["YYYY-MM-DD", ...] (null = full range)
+  handoverToId   String?     @map("handover_to_id") @db.Uuid
+  handoverNote   String?     @map("handover_note") @db.Text
+  contactDuringLeave String? @map("contact_during_leave") @db.Text
   createdAt      DateTime    @default(now()) @map("created_at")
   updatedAt      DateTime    @updatedAt @map("updated_at")
 

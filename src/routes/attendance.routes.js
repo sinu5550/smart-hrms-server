@@ -153,6 +153,25 @@ function createAttendanceRouter(prisma) {
   // All attendance endpoints require authentication
   router.use(authenticateToken);
 
+  // Work-From-Home employees (users.work_mode = 'REMOTE') can punch from anywhere:
+  // no office Wi-Fi/IP restriction and no office QR scan required.
+  async function isRemoteWorker(userId) {
+    try {
+      const u = await prisma.user.findUnique({ where: { id: userId }, select: { workMode: true } });
+      return u?.workMode === "REMOTE";
+    } catch {
+      return false;
+    }
+  }
+
+  async function officeOrRemoteGuard(req, res, next) {
+    if (await isRemoteWorker(req.user.userId)) {
+      req.isRemoteWorker = true;
+      return next();
+    }
+    return officeIpGuard(prisma, req, res, next);
+  }
+
   // GET /api/attendance/today-status
   router.get("/today-status", async (req, res, next) => {
     try {
@@ -183,6 +202,7 @@ function createAttendanceRouter(prisma) {
         where: { id: req.user.userId },
         select: {
           attendanceExempt: true,
+          workMode: true,
           role: true,
           departmentId: true,
           rosterOffDays: true,
@@ -254,6 +274,7 @@ function createAttendanceRouter(prisma) {
           isExempt,
           rosterDetails,
           activeOutwork: activeOutwork || null,
+          isRemoteWorker: user?.workMode === "REMOTE",
         });
       }
 
@@ -264,6 +285,7 @@ function createAttendanceRouter(prisma) {
         isExempt,
         rosterDetails,
         activeOutwork: activeOutwork || null,
+        isRemoteWorker: user?.workMode === "REMOTE",
       });
     } catch (err) {
       next(err);
@@ -273,14 +295,15 @@ function createAttendanceRouter(prisma) {
   // POST /api/attendance/check-in
   router.post(
     "/check-in",
-    (req, res, next) => officeIpGuard(prisma, req, res, next),
+    officeOrRemoteGuard,
     async (req, res, next) => {
       try {
         const dto = req.body || {};
         const incomingSecret = (dto.qrSecret || "").trim();
         const validStaticSecret = process.env.OFFICE_QR_SECRET;
 
-        let isQrValid = false;
+        // Work-From-Home employees do not scan the office QR code
+        let isQrValid = Boolean(req.isRemoteWorker);
 
         // 1. Check if it's the static office token
         if (incomingSecret && incomingSecret === validStaticSecret) {
@@ -339,8 +362,8 @@ function createAttendanceRouter(prisma) {
             ipAddress,
             punchInLatitude: dto.latitude || null,
             punchInLongitude: dto.longitude || null,
-            punchInAddress: dto.address || null,
-            punchInDeviceType: dto.deviceType || "MOBILE_PWA",
+            punchInAddress: dto.address || (req.isRemoteWorker ? "Work From Home" : null),
+            punchInDeviceType: req.isRemoteWorker ? "WFH_REMOTE" : dto.deviceType || "MOBILE_PWA",
             punchInSelfieUrl: dto.selfieUrl || null,
           },
           include: {
@@ -358,7 +381,7 @@ function createAttendanceRouter(prisma) {
   // POST /api/attendance/break-start
   router.post(
     "/break-start",
-    (req, res, next) => officeIpGuard(prisma, req, res, next),
+    officeOrRemoteGuard,
     async (req, res, next) => {
       try {
         const dto = req.body || {};
@@ -424,7 +447,7 @@ function createAttendanceRouter(prisma) {
   // POST /api/attendance/break-end
   router.post(
     "/break-end",
-    (req, res, next) => officeIpGuard(prisma, req, res, next),
+    officeOrRemoteGuard,
     async (req, res, next) => {
       try {
         const today = await getOrganizationAttendanceDate(req.user.organizationId);
@@ -504,6 +527,13 @@ function createAttendanceRouter(prisma) {
         where: { userId_date: { userId: req.user.userId, date: today } },
         select: { punchInDeviceType: true },
       });
+
+      // Work-From-Home employees: no IP restriction and no QR for checkout
+      if (await isRemoteWorker(req.user.userId)) {
+        req.isRemoteWorker = true;
+        req.isOutworkAllowed = true;
+        return next();
+      }
 
       // If user has outwork today or checked in via OUTWORK, bypass office IP restriction!
       if (hasOutwork || currentAtt?.punchInDeviceType === "OUTWORK" || req.body?.isOutworkCheckOut) {
@@ -590,7 +620,9 @@ function createAttendanceRouter(prisma) {
             totalWorkMinutes
           );
 
-          const punchOutAddress = dto.address || (req.isOutworkAllowed ? "Outwork Remote Checkout" : null);
+          const punchOutAddress =
+            dto.address ||
+            (req.isRemoteWorker ? "Work From Home" : req.isOutworkAllowed ? "Outwork Remote Checkout" : null);
 
           return tx.attendance.update({
             where: { id: attendance.id },
@@ -1229,7 +1261,7 @@ function createAttendanceRouter(prisma) {
           startDate: { lte: endUtc },
           endDate: { gte: startUtc },
         },
-        select: { startDate: true, endDate: true, reason: true },
+        select: { startDate: true, endDate: true, reason: true, leaveDates: true },
       });
 
       // Fetch official holidays in range
@@ -1321,6 +1353,8 @@ function createAttendanceRouter(prisma) {
 
         const calTime = new Date(dateStr).getTime();
         const hasLeave = leaves.some((l) => {
+          // Multi-date leave (e.g. exam routine): only the explicitly selected dates count as leave
+          if (Array.isArray(l.leaveDates) && l.leaveDates.length > 0) return l.leaveDates.includes(dateStr);
           const lStart = new Date(l.startDate).getTime();
           const lEnd = new Date(l.endDate).getTime();
           return calTime >= lStart && calTime <= lEnd;
@@ -1635,6 +1669,7 @@ function createAttendanceRouter(prisma) {
           userId: true,
           startDate: true,
           endDate: true,
+          leaveDates: true,
         },
       });
 
@@ -1741,6 +1776,8 @@ function createAttendanceRouter(prisma) {
           const calTime = new Date(cal.dateStr).getTime();
           const hasLeave = leaves.some((l) => {
             if (l.userId !== emp.id) return false;
+            // Multi-date leave: only the explicitly selected dates count as leave
+            if (Array.isArray(l.leaveDates) && l.leaveDates.length > 0) return l.leaveDates.includes(cal.dateStr);
             const lStart = new Date(l.startDate).getTime();
             const lEnd = new Date(l.endDate).getTime();
             return calTime >= lStart && calTime <= lEnd;

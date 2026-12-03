@@ -483,6 +483,15 @@ function createEmployeesRouter(prisma) {
           leaveType: { select: { name: true } },
         },
       });
+      // Multi-date leaves only count on their explicitly selected dates
+      const todayKey = new Date(now.getTime() + 6 * 3600 * 1000).toISOString().slice(0, 10); // Asia/Dhaka date
+      const todayKeyUtc = todayStart.toISOString().slice(0, 10);
+      for (let i = leavesToday.length - 1; i >= 0; i--) {
+        const ld = leavesToday[i].leaveDates;
+        if (Array.isArray(ld) && ld.length > 0 && !ld.includes(todayKey) && !ld.includes(todayKeyUtc)) {
+          leavesToday.splice(i, 1);
+        }
+      }
 
       // 4. Running Month Birthdays (only tick-marked attendance-eligible employees)
       const allActiveOrgEmployees = await prisma.user.findMany({
@@ -726,6 +735,7 @@ function createEmployeesRouter(prisma) {
           bloodGroup: true,
           avatarUrl: true,
           attendanceExempt: true,
+          workMode: true,
           permissions: true,
           joiningDate: true,
           gender: true,
@@ -787,6 +797,7 @@ function createEmployeesRouter(prisma) {
           bloodGroup: true,
           avatarUrl: true,
           attendanceExempt: true,
+          workMode: true,
           permissions: true,
           joiningDate: true,
           resignationDate: true,
@@ -996,6 +1007,7 @@ function createEmployeesRouter(prisma) {
           gender: dto.gender,
           joiningDate: dto.joiningDate ? new Date(dto.joiningDate) : undefined,
           avatarUrl: dto.avatarUrl || undefined,
+          workMode: dto.workMode === "REMOTE" ? "REMOTE" : "OFFICE",
         },
         select: {
           id: true,
@@ -1208,6 +1220,7 @@ function createEmployeesRouter(prisma) {
           joiningDate: dto.joiningDate ? new Date(dto.joiningDate) : undefined,
           avatarUrl: dto.avatarUrl,
           attendanceExempt: dto.attendanceExempt !== undefined ? Boolean(dto.attendanceExempt) : undefined,
+          workMode: dto.workMode === "REMOTE" || dto.workMode === "OFFICE" ? dto.workMode : undefined,
           ...passwordData,
           ...permissionsData,
         },
@@ -1222,6 +1235,7 @@ function createEmployeesRouter(prisma) {
           bloodGroup: true,
           avatarUrl: true,
           attendanceExempt: true,
+          workMode: true,
           permissions: true,
           shiftId: true,
           shift: { select: { id: true, shiftName: true, startTime: true, endTime: true } },

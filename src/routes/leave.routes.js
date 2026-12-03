@@ -28,6 +28,150 @@ function createLeaveRouter(prisma) {
     return prisma.leaveType.findMany({ where: { organizationId } });
   }
 
+  // Optional leave types from the official leave form that are created on first use
+  const OPTIONAL_LEAVE_TYPES = {
+    MATERNITY: { daysAllowed: 112, isPaid: true },
+    PATERNITY: { daysAllowed: 5, isPaid: true },
+    UNPAID: { daysAllowed: 0, isPaid: false },
+  };
+
+  async function resolveLeaveType(organizationId, leaveTypeName) {
+    const types = await ensureDefaultLeaveTypes(organizationId);
+    let matched = types.find((t) => t.name === leaveTypeName);
+    if (!matched && OPTIONAL_LEAVE_TYPES[leaveTypeName]) {
+      const def = OPTIONAL_LEAVE_TYPES[leaveTypeName];
+      matched = await prisma.leaveType
+        .create({ data: { organizationId, name: leaveTypeName, daysAllowed: def.daysAllowed, isPaid: def.isPaid } })
+        .catch(() => null);
+      if (!matched) {
+        matched = await prisma.leaveType.findFirst({ where: { organizationId, name: leaveTypeName } });
+      }
+    }
+    return matched || types[0] || null;
+  }
+
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const normalizeDateList = (list) =>
+    Array.from(
+      new Set(
+        (Array.isArray(list) ? list : [])
+          .map((d) => String(d || "").slice(0, 10))
+          .filter((d) => DATE_RE.test(d) && !isNaN(new Date(d).getTime()))
+      )
+    ).sort();
+
+  // Attach handover colleague details (handover_to_id has no FK relation, so resolve manually)
+  async function attachHandoverUsers(requests, organizationId) {
+    const ids = Array.from(new Set(requests.map((r) => r.handoverToId).filter(Boolean)));
+    if (ids.length === 0) return requests.map((r) => ({ ...r, handoverTo: null }));
+    const users = await prisma.user.findMany({
+      where: { id: { in: ids }, organizationId },
+      select: {
+        id: true,
+        fullName: true,
+        employeeId: true,
+        designation: { select: { name: true } },
+      },
+    });
+    const map = new Map(users.map((u) => [u.id, u]));
+    return requests.map((r) => ({ ...r, handoverTo: r.handoverToId ? map.get(r.handoverToId) || null : null }));
+  }
+
+  // GET /api/leave/handover-candidates
+  // Colleagues from the caller's OWN department only (for optional work handover)
+  router.get("/handover-candidates", async (req, res, next) => {
+    try {
+      const organizationId = req.user.organizationId;
+      const me = await prisma.user.findUnique({
+        where: { id: req.user.userId },
+        select: { departmentId: true },
+      });
+      if (!me?.departmentId) return res.status(200).json([]);
+
+      const colleagues = await prisma.user.findMany({
+        where: {
+          organizationId,
+          departmentId: me.departmentId,
+          isDeleted: false,
+          id: { not: req.user.userId },
+          status: { notIn: ["RESIGNED", "TERMINATED"] },
+        },
+        select: {
+          id: true,
+          fullName: true,
+          employeeId: true,
+          avatarUrl: true,
+          designation: { select: { name: true } },
+        },
+      });
+      colleagues.sort((a, b) =>
+        (a.employeeId || "").localeCompare(b.employeeId || "", undefined, { numeric: true, sensitivity: "base" })
+      );
+      return res.status(200).json(colleagues);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // GET /api/leave/balance?userId=<optional, managers only>
+  // Live leave balance for the current year computed from leave types and approved/pending requests
+  router.get("/balance", async (req, res, next) => {
+    try {
+      const organizationId = req.user.organizationId;
+      const targetUserId = req.query.userId && req.query.userId !== req.user.userId ? String(req.query.userId) : req.user.userId;
+
+      if (targetUserId !== req.user.userId) {
+        const role = req.user.role;
+        const allowed = ["OWNER", "ADMIN", "HR", "PLATFORM_ADMIN"].includes(role) || req.user.isOwner;
+        if (!allowed) {
+          const target = await prisma.user.findFirst({ where: { id: targetUserId, organizationId }, select: { departmentId: true } });
+          const heads = target?.departmentId
+            ? await prisma.department.findFirst({ where: { id: target.departmentId, organizationId, headUserId: req.user.userId } })
+            : null;
+          if (!heads) return res.status(403).json({ message: "Not allowed to view this balance." });
+        }
+      }
+
+      const types = await ensureDefaultLeaveTypes(organizationId);
+      const year = Number(new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Dhaka" }).slice(0, 4));
+      const yearStart = new Date(Date.UTC(year, 0, 1));
+      const yearEnd = new Date(Date.UTC(year, 11, 31));
+
+      const requests = await prisma.leaveRequest.findMany({
+        where: {
+          organizationId,
+          userId: targetUserId,
+          status: { in: ["APPROVED", "PENDING"] },
+          startDate: { lte: yearEnd },
+          endDate: { gte: yearStart },
+        },
+        select: { leaveTypeId: true, totalDays: true, status: true },
+      });
+
+      const balances = types.map((t) => {
+        const used = requests
+          .filter((r) => r.leaveTypeId === t.id && r.status === "APPROVED")
+          .reduce((sum, r) => sum + Number(r.totalDays || 0), 0);
+        const pending = requests
+          .filter((r) => r.leaveTypeId === t.id && r.status === "PENDING")
+          .reduce((sum, r) => sum + Number(r.totalDays || 0), 0);
+        return {
+          leaveTypeId: t.id,
+          name: t.name,
+          isPaid: t.isPaid,
+          allowed: t.daysAllowed,
+          used: Math.round(used * 100) / 100,
+          pending: Math.round(pending * 100) / 100,
+          remaining: Math.max(0, Math.round((t.daysAllowed - used) * 100) / 100),
+        };
+      });
+
+      return res.status(200).json({ year, balances });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // GET /api/leave/types
   router.get("/types", async (req, res, next) => {
     try {
@@ -142,7 +286,7 @@ function createLeaveRouter(prisma) {
         },
       });
 
-      return res.status(200).json(requests);
+      return res.status(200).json(await attachHandoverUsers(requests, organizationId));
     } catch (err) {
       next(err);
     }
@@ -151,33 +295,92 @@ function createLeaveRouter(prisma) {
   // POST /api/leave (Apply for Leave)
   router.post("/", async (req, res, next) => {
     try {
-      const { leaveTypeName, startDate, endDate, totalDays, reason } = req.body || {};
+      const {
+        leaveTypeName,
+        startDate,
+        endDate,
+        totalDays,
+        reason,
+        dateMode, // "SINGLE" | "RANGE" | "MULTIPLE" (optional, defaults to range behaviour)
+        leaveDates, // ["YYYY-MM-DD", ...] for MULTIPLE
+        handoverToId,
+        handoverNote,
+        contactDuringLeave,
+      } = req.body || {};
       const organizationId = req.user.organizationId;
       const userId = req.user.userId;
 
-      if (!startDate || !endDate || !reason) {
-        return res.status(400).json({ message: "Start date, end date, and reason are required." });
+      if (!reason || !String(reason).trim()) {
+        return res.status(400).json({ message: "Reason for leave is required." });
       }
 
-      const types = await ensureDefaultLeaveTypes(organizationId);
-      const matchedType = types.find((t) => t.name === leaveTypeName) || types[0];
-
+      const matchedType = await resolveLeaveType(organizationId, leaveTypeName);
       if (!matchedType) {
         return res.status(400).json({ message: "Invalid leave type." });
       }
 
-      let days = Number(totalDays);
-      const s = new Date(startDate);
-      const e = new Date(endDate);
-      const diffDays = Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+      let start;
+      let end;
+      let days;
+      let specificDates = null;
 
-      if (!days || isNaN(days) || days <= 0) {
-        days = diffDays > 0 ? diffDays : 1;
-      } else if (leaveTypeName !== "SHORT_LEAVE") {
-        // Automatically sync inclusive day count for multi-day leaves (e.g. 11 Nov to 12 Nov = 2 Days)
-        if (diffDays > 0 && diffDays > days) {
+      if (dateMode === "MULTIPLE") {
+        const dates = normalizeDateList(leaveDates);
+        if (dates.length === 0) {
+          return res.status(400).json({ message: "Please select at least one leave date." });
+        }
+        if (dates.length > 60) {
+          return res.status(400).json({ message: "Too many dates selected in one application (max 60)." });
+        }
+        start = dates[0];
+        end = dates[dates.length - 1];
+        days = dates.length;
+        // Only store the explicit list when the dates are not one continuous run
+        const continuous =
+          Math.round((new Date(end).getTime() - new Date(start).getTime()) / 86400000) + 1 === dates.length;
+        specificDates = continuous ? null : dates;
+      } else {
+        if (!startDate) {
+          return res.status(400).json({ message: "Leave date is required." });
+        }
+        start = String(startDate).slice(0, 10);
+        end = dateMode === "SINGLE" ? start : String(endDate || startDate).slice(0, 10);
+        if (!DATE_RE.test(start) || !DATE_RE.test(end)) {
+          return res.status(400).json({ message: "Invalid leave date format." });
+        }
+        if (end < start) {
+          return res.status(400).json({ message: "End date cannot be before start date." });
+        }
+        const diffDays = Math.round((new Date(end).getTime() - new Date(start).getTime()) / 86400000) + 1;
+        days = Number(totalDays);
+        if (!days || isNaN(days) || days <= 0) {
+          days = diffDays > 0 ? diffDays : 1;
+        } else if (leaveTypeName !== "SHORT_LEAVE" && diffDays > 0 && diffDays > days) {
+          // Automatically sync inclusive day count for multi-day leaves (e.g. 11 Nov to 12 Nov = 2 Days)
           days = diffDays;
         }
+      }
+
+      // Optional work handover: only to an active colleague of the SAME department
+      let validHandoverId = null;
+      if (handoverToId) {
+        const me = await prisma.user.findUnique({ where: { id: userId }, select: { departmentId: true } });
+        const colleague = me?.departmentId
+          ? await prisma.user.findFirst({
+              where: {
+                id: String(handoverToId),
+                organizationId,
+                departmentId: me.departmentId,
+                isDeleted: false,
+                NOT: { id: userId },
+              },
+              select: { id: true },
+            })
+          : null;
+        if (!colleague) {
+          return res.status(400).json({ message: "Handover colleague must be from your own department." });
+        }
+        validHandoverId = colleague.id;
       }
 
       const created = await prisma.leaveRequest.create({
@@ -185,11 +388,15 @@ function createLeaveRouter(prisma) {
           organizationId,
           userId,
           leaveTypeId: matchedType.id,
-          startDate: new Date(startDate),
-          endDate: new Date(endDate),
+          startDate: new Date(start),
+          endDate: new Date(end),
           totalDays: days,
-          reason: reason.trim(),
+          reason: String(reason).trim(),
           status: "PENDING",
+          leaveDates: specificDates || undefined,
+          handoverToId: validHandoverId,
+          handoverNote: handoverNote ? String(handoverNote).trim() || null : null,
+          contactDuringLeave: contactDuringLeave ? String(contactDuringLeave).trim() || null : null,
         },
         include: {
           leaveType: true,

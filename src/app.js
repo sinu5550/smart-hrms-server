@@ -77,8 +77,23 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+// Additive schema guard: makes sure the new optional columns (users.work_mode,
+// leave_requests.leave_dates / handover_* / contact_during_leave) exist before
+// any API request uses them. It only ADDs missing columns; existing data is never touched.
+const { ensureAdditiveSchema } = require("./schema-guard");
+const schemaReady = ensureAdditiveSchema(prisma)
+  .then((added) => {
+    if (added.length) console.log("Schema guard added columns:", added.join(", "));
+  })
+  .catch((err) => console.error("Schema guard failed (no data changed):", err.message));
+
 // Mount /api prefixed routes
 const apiRouter = express.Router();
+
+apiRouter.use(async (_req, _res, next) => {
+  await schemaReady;
+  next();
+});
 
 apiRouter.use("/auth", createAuthRouter(prisma));
 apiRouter.use("/attendance", createAttendanceRouter(prisma));
