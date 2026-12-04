@@ -3,6 +3,7 @@ const crypto = require("crypto");
 const http = require("http");
 const https = require("https");
 const path = require("path");
+const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
 const fs = require("fs");
 const AdmZip = require("adm-zip");
 const QRCode = require("qrcode");
@@ -529,9 +530,8 @@ function createDevicesRouter(prisma) {
       // Convert checkOutDate to local hours/minutes (+06:00)
       const checkOut = new Date(checkOutDate);
       let checkOutMins = ((checkOut.getUTCHours() + 6) % 24) * 60 + checkOut.getUTCMinutes();
-      if (shiftEndMins >= 24 * 60 && checkOutMins < shiftStartMins) {
-        checkOutMins += 24 * 60;
-      }
+      // Checkout after midnight but before the org day cutoff continues the same duty
+      checkOutMins = adjustCheckoutMins(checkOutMins, shiftEndMins, shiftStartMins, await getOrgCutoffMins(prisma, organizationId));
 
       // Overtime Rule: Counted only when checkout occurs AFTER shiftEnd + buffer threshold (e.g. after 6:30 for 6:00 end + 30 min buffer)
       if (checkOutMins > shiftEndMins + thresholdMins) {

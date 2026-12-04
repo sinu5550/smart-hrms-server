@@ -1,6 +1,7 @@
 const express = require("express");
 const crypto = require("crypto");
 const { authenticateToken, requireRoles, requirePermissions, officeIpGuard, resolveClientIp } = require("../middleware");
+const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
 
 function createAttendanceRouter(prisma) {
   const router = express.Router();
@@ -133,9 +134,8 @@ function createAttendanceRouter(prisma) {
       // Check-out time in Bangladesh time (+06:00)
       const localCheckOut = new Date(checkOutDate.getTime() + 6 * 60 * 60 * 1000);
       let checkOutMins = localCheckOut.getUTCHours() * 60 + localCheckOut.getUTCMinutes();
-      if (shiftEndMins >= 24 * 60 && checkOutMins < shiftStartMins) {
-        checkOutMins += 24 * 60;
-      }
+      // Checkout after midnight but before the org day cutoff continues the same duty
+      checkOutMins = adjustCheckoutMins(checkOutMins, shiftEndMins, shiftStartMins, await getOrgCutoffMins(prisma, organizationId));
 
       // Overtime Rule: Counted only when checkout occurs AFTER shiftEnd + buffer threshold (e.g. after 6:30 for 6:00 end + 30 min buffer)
       // Overtime minutes = minutes worked past shift end (e.g., 6:40 checkout = 40 mins overtime, or 10 mins beyond buffer)
@@ -1028,6 +1028,7 @@ function createAttendanceRouter(prisma) {
   // GET /api/attendance/admin/by-date
   router.get("/admin/by-date", requireRoles("HR", "ADMIN"), async (req, res, next) => {
     try {
+      const orgCutoffMins = await getOrgCutoffMins(prisma, req.user.organizationId);
       const { date, startDate, endDate, userId } = req.query;
       if (!date && !startDate) {
         return res.status(400).json({ message: "Date or startDate query parameter is required." });
@@ -1139,7 +1140,7 @@ function createAttendanceRouter(prisma) {
 
           const cOut = new Date(rec.checkOutTime);
           let cOutMins = ((cOut.getUTCHours() + 6) % 24) * 60 + cOut.getUTCMinutes();
-          if (sEndMins >= 24 * 60 && cOutMins < shiftStartMins) cOutMins += 24 * 60;
+          cOutMins = adjustCheckoutMins(cOutMins, sEndMins, shiftStartMins, orgCutoffMins);
 
           if (cOutMins > sEndMins + threshold) {
             dynamicOvertime = cOutMins - sEndMins;
@@ -1167,6 +1168,7 @@ function createAttendanceRouter(prisma) {
   // Also accessible by employees viewing their own reports (or HR/ADMIN viewing any)
   router.get("/admin/individual-report", async (req, res, next) => {
     try {
+      const orgCutoffMins = await getOrgCutoffMins(prisma, req.user.organizationId);
       let { userId, month, startDate: qStartDate, endDate: qEndDate } = req.query;
       const organizationId = req.user.organizationId;
       const callerRole = req.user.role;
@@ -1419,7 +1421,7 @@ function createAttendanceRouter(prisma) {
 
             const cOut = new Date(att.checkOutTime);
             let cOutMins = ((cOut.getUTCHours() + 6) % 24) * 60 + cOut.getUTCMinutes();
-            if (sEndMins >= 24 * 60 && cOutMins < shiftStartMins) cOutMins += 24 * 60;
+            cOutMins = adjustCheckoutMins(cOutMins, sEndMins, shiftStartMins, orgCutoffMins);
 
             if (cOutMins > sEndMins + threshold) {
               otMins = cOutMins - sEndMins;
@@ -1565,6 +1567,7 @@ function createAttendanceRouter(prisma) {
   // Generates per-employee aggregated summary for date range (as in user requirement)
   router.get("/admin/summary-report", requireRoles("HR", "ADMIN"), async (req, res, next) => {
     try {
+      const orgCutoffMins = await getOrgCutoffMins(prisma, req.user.organizationId);
       const { startDate, endDate, departmentId } = req.query;
       if (!startDate || !endDate) {
         return res.status(400).json({ message: "startDate and endDate are required." });
@@ -1809,7 +1812,7 @@ function createAttendanceRouter(prisma) {
 
               const cOut = new Date(attRecord.checkOutTime);
               let cOutMins = ((cOut.getUTCHours() + 6) % 24) * 60 + cOut.getUTCMinutes();
-              if (sEndMins >= 24 * 60 && cOutMins < shiftStartMins) cOutMins += 24 * 60;
+              cOutMins = adjustCheckoutMins(cOutMins, sEndMins, shiftStartMins, orgCutoffMins);
 
               if (cOutMins > sEndMins + threshold) {
                 otMins = cOutMins - sEndMins;
