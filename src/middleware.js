@@ -210,7 +210,46 @@ async function officeIpGuard(prisma, req, res, next) {
   }
 }
 
+// Attendance visibility scope:
+// - OWNER / ADMIN / HR / PLATFORM_ADMIN (or org owner email): whole organization (deptIds = null)
+// - Department Head without those roles: only the departments they head (read-only views)
+const FULL_ACCESS_ROLES = ["PLATFORM_ADMIN", "OWNER", "ADMIN", "HR"];
+
+async function resolveDeptScope(prisma, req) {
+  if (FULL_ACCESS_ROLES.includes(req.user?.role)) return { isManager: true, deptIds: null };
+  const [org, depts] = await Promise.all([
+    prisma.organization.findUnique({ where: { id: req.user.organizationId }, select: { ownerEmail: true } }),
+    prisma.department.findMany({
+      where: { organizationId: req.user.organizationId, headUserId: req.user.userId },
+      select: { id: true },
+    }),
+  ]);
+  if (org?.ownerEmail && req.user.email && org.ownerEmail.toLowerCase() === req.user.email.toLowerCase()) {
+    return { isManager: true, deptIds: null };
+  }
+  return { isManager: false, deptIds: depts.map((d) => d.id) };
+}
+
+// Allows managers, or Department Heads (scoped to their own departments). Sets req.deptScope.
+function requireManagerOrDeptHead(prisma) {
+  return async (req, res, next) => {
+    if (!req.user) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const scope = await resolveDeptScope(prisma, req);
+      if (!scope.isManager && scope.deptIds.length === 0) {
+        return res.status(403).json({ message: "Forbidden: Insufficient privileges." });
+      }
+      req.deptScope = scope;
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
 module.exports = {
+  resolveDeptScope,
+  requireManagerOrDeptHead,
   resolveClientIp,
   authenticateToken,
   requireRoles,

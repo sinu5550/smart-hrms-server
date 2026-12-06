@@ -1,6 +1,14 @@
 const express = require("express");
 const crypto = require("crypto");
-const { authenticateToken, requireRoles, requirePermissions, officeIpGuard, resolveClientIp } = require("../middleware");
+const {
+  authenticateToken,
+  requireRoles,
+  requirePermissions,
+  officeIpGuard,
+  resolveClientIp,
+  resolveDeptScope,
+  requireManagerOrDeptHead,
+} = require("../middleware");
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
 
 function createAttendanceRouter(prisma) {
@@ -1026,7 +1034,7 @@ function createAttendanceRouter(prisma) {
   });
 
   // GET /api/attendance/admin/by-date
-  router.get("/admin/by-date", requireRoles("HR", "ADMIN"), async (req, res, next) => {
+  router.get("/admin/by-date", requireManagerOrDeptHead(prisma), async (req, res, next) => {
     try {
       const orgCutoffMins = await getOrgCutoffMins(prisma, req.user.organizationId);
       const { date, startDate, endDate, userId } = req.query;
@@ -1059,10 +1067,12 @@ function createAttendanceRouter(prisma) {
           organizationId: req.user.organizationId,
           date: dateFilter,
           ...(userId && userId !== "ALL" ? { userId } : {}),
-          ...(ownerEmail
+          ...(ownerEmail || req.deptScope.deptIds
             ? {
                 user: {
-                  email: { not: ownerEmail },
+                  ...(ownerEmail ? { email: { not: ownerEmail } } : {}),
+                  // Department Heads only see their own department members
+                  ...(req.deptScope.deptIds ? { departmentId: { in: req.deptScope.deptIds } } : {}),
                 },
               }
             : {}),
@@ -1174,9 +1184,21 @@ function createAttendanceRouter(prisma) {
       const callerRole = req.user.role;
       const callerId = req.user.userId;
 
-      // If called by normal EMPLOYEE, force userId to caller's own id for strict security
-      if (callerRole === "EMPLOYEE") {
-        userId = callerId;
+      // Normal employees can only see their own report. Department Heads can also see
+      // members of the departments they head. Managers (Owner/Admin/HR) can see everyone.
+      const scope = await resolveDeptScope(prisma, req);
+      if (!scope.isManager) {
+        if (!userId || userId === callerId || scope.deptIds.length === 0) {
+          userId = callerId;
+        } else {
+          const member = await prisma.user.findFirst({
+            where: { id: String(userId), organizationId, departmentId: { in: scope.deptIds } },
+            select: { id: true },
+          });
+          if (!member) {
+            return res.status(403).json({ message: "You can only view reports of your own department." });
+          }
+        }
       }
 
       if (!userId) {
@@ -1565,7 +1587,7 @@ function createAttendanceRouter(prisma) {
 
   // GET /api/attendance/admin/summary-report
   // Generates per-employee aggregated summary for date range (as in user requirement)
-  router.get("/admin/summary-report", requireRoles("HR", "ADMIN"), async (req, res, next) => {
+  router.get("/admin/summary-report", requireManagerOrDeptHead(prisma), async (req, res, next) => {
     try {
       const orgCutoffMins = await getOrgCutoffMins(prisma, req.user.organizationId);
       const { startDate, endDate, departmentId } = req.query;
@@ -1601,7 +1623,19 @@ function createAttendanceRouter(prisma) {
           organizationId,
           role: { not: "OWNER" },
           ...(ownerEmail ? { email: { not: ownerEmail } } : {}),
-          ...(departmentId && departmentId !== "ALL" ? { departmentId } : {}),
+          ...(req.deptScope.deptIds
+            ? {
+                // Department Heads only see their own department(s)
+                departmentId: {
+                  in:
+                    departmentId && departmentId !== "ALL" && req.deptScope.deptIds.includes(departmentId)
+                      ? [departmentId]
+                      : req.deptScope.deptIds,
+                },
+              }
+            : departmentId && departmentId !== "ALL"
+            ? { departmentId }
+            : {}),
           isDeleted: false,
         },
         select: {

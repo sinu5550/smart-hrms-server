@@ -3,7 +3,7 @@ const crypto = require("crypto");
 const bcrypt = require("bcrypt");
 const https = require("https");
 const multer = require("multer");
-const { authenticateToken, requireRoles } = require("../middleware");
+const { authenticateToken, requireRoles, requireManagerOrDeptHead } = require("../middleware");
 const { sendDeviceCommandViaTunnel } = require("../device-tunnel");
 
 // Helper to push/update employee on all active Hikvision biometric terminals
@@ -345,7 +345,14 @@ function createEmployeesRouter(prisma) {
   const router = express.Router();
 
   router.use(authenticateToken);
-  router.use(requireRoles("HR", "ADMIN"));
+  // Department Heads may read the employee LIST (scoped to their own departments, limited fields).
+  // Every other employees endpoint stays HR / Admin / Owner only.
+  router.use((req, res, next) => {
+    if (req.method === "GET" && (req.path === "/" || req.path === "")) {
+      return requireManagerOrDeptHead(prisma)(req, res, next);
+    }
+    return requireRoles("HR", "ADMIN")(req, res, next);
+  });
 
   // GET /api/employees/dashboard-stats
   router.get("/dashboard-stats", async (req, res, next) => {
@@ -720,6 +727,34 @@ function createEmployeesRouter(prisma) {
       // The Organization Owner must NOT be listed in the employee directory
       if (ownerEmail) {
         where.email = { not: ownerEmail };
+      }
+
+      // Department Heads: only their own department members, with non-sensitive fields only
+      const deptIds = req.deptScope?.deptIds;
+      if (deptIds) {
+        where.departmentId = { in: departmentId && departmentId !== "ALL" && deptIds.includes(departmentId) ? [departmentId] : deptIds };
+        const members = await prisma.user.findMany({
+          where,
+          select: {
+            id: true,
+            employeeId: true,
+            fullName: true,
+            email: true,
+            avatarUrl: true,
+            status: true,
+            workMode: true,
+            departmentId: true,
+            designationId: true,
+            shiftId: true,
+            department: { select: { id: true, name: true } },
+            designation: { select: { id: true, name: true } },
+            shift: { select: { id: true, shiftName: true, startTime: true, endTime: true } },
+          },
+        });
+        members.sort((a, b) =>
+          (a.employeeId || "").localeCompare(b.employeeId || "", undefined, { numeric: true, sensitivity: "base" })
+        );
+        return res.status(200).json(members.map((m) => ({ ...m, isOwner: false })));
       }
 
       const employees = await prisma.user.findMany({

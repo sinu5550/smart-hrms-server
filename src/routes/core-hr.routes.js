@@ -5,7 +5,12 @@ function createCoreHrRouter(prisma) {
   const router = express.Router();
 
   router.use(authenticateToken);
-  router.use(requireRoles("ADMIN", "HR"));
+  // Employment status list is read-only configuration needed by Department Heads' attendance reports.
+  // Everything else (and every write) stays Admin / HR / Owner only.
+  router.use((req, res, next) => {
+    if (req.method === "GET" && req.path === "/employment-statuses") return next();
+    return requireRoles("ADMIN", "HR")(req, res, next);
+  });
 
   // 1. Branches
   router.get("/branches", async (req, res, next) => {
