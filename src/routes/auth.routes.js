@@ -2,6 +2,7 @@ const express = require("express");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const { authenticateToken } = require("../middleware");
+const { effectiveRole } = require("../full-access");
 const { createAndSendOtp, verifyOtp } = require("../otp.service");
 
 function createAuthRouter(prisma) {
@@ -66,7 +67,8 @@ function createAuthRouter(prisma) {
         employeeId: user.employeeId,
         email: user.email,
         fullName: user.fullName,
-        role: user.role,
+        role: effectiveRole(user.role, activePermissions),
+        baseRole: user.role,
         attendanceExempt: Boolean(user.attendanceExempt),
         workMode: user.workMode || "OFFICE",
         isOwner: user.role === "OWNER" || (organizationData?.ownerEmail && user.email?.toLowerCase() === organizationData.ownerEmail.toLowerCase()),
@@ -333,6 +335,8 @@ function createAuthRouter(prisma) {
 
       return res.status(200).json({
         ...user,
+        role: effectiveRole(user.role, mergedPermissions),
+        baseRole: user.role,
         isOwner: user.role === "OWNER" || (user.organization?.ownerEmail && user.email?.toLowerCase() === user.organization.ownerEmail.toLowerCase()),
         isDeptHead,
         headedDepartments: user.headedDepartments || [],

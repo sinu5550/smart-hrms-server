@@ -1,4 +1,5 @@
 const jwt = require("jsonwebtoken");
+const { effectiveRole } = require("./full-access");
 
 function resolveClientIp(req) {
   const xForwardedFor = req.headers["x-forwarded-for"];
@@ -19,6 +20,32 @@ function resolveClientIp(req) {
   return rawIp === "::1" ? "127.0.0.1" : rawIp;
 }
 
+// Employees granted every permission (directly or via a custom role) act as ADMIN.
+// Cached briefly so permission changes apply within ~30 seconds without extra load.
+const fullAccessCache = new Map();
+const FULL_ACCESS_TTL_MS = 30 * 1000;
+
+async function resolveEffectiveRole(user) {
+  if (user.role !== "EMPLOYEE" || !user.userId) return user.role;
+  const cached = fullAccessCache.get(user.userId);
+  if (cached && cached.expires > Date.now()) return cached.role;
+  try {
+    const { prisma } = require("./prisma");
+    const dbUser = await prisma.user.findUnique({
+      where: { id: user.userId },
+      select: { role: true, permissions: true, customRole: { select: { permissions: true } } },
+    });
+    const direct = Array.isArray(dbUser?.permissions) ? dbUser.permissions : [];
+    const fromRole = Array.isArray(dbUser?.customRole?.permissions) ? dbUser.customRole.permissions : [];
+    const role = effectiveRole(dbUser?.role || user.role, [...direct, ...fromRole]);
+    fullAccessCache.set(user.userId, { role, expires: Date.now() + FULL_ACCESS_TTL_MS });
+    if (fullAccessCache.size > 5000) fullAccessCache.clear();
+    return role;
+  } catch {
+    return user.role; // fail safe: keep the token's role
+  }
+}
+
 function authenticateToken(req, res, next) {
   const authHeader = req.headers.authorization;
   const token = (authHeader && authHeader.split(" ")[1]) || req.query.token;
@@ -27,13 +54,22 @@ function authenticateToken(req, res, next) {
     return res.status(401).json({ message: "Unauthorized: Missing authentication token." });
   }
 
+  let decoded;
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = decoded; // { userId, email, role, organizationId }
-    next();
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch (err) {
     return res.status(401).json({ message: "Unauthorized: Invalid or expired token." });
   }
+
+  req.user = decoded; // { userId, email, role, organizationId }
+  if (decoded.role !== "EMPLOYEE") return next();
+
+  resolveEffectiveRole(decoded).then((role) => {
+    if (role !== decoded.role) {
+      req.user = { ...decoded, baseRole: decoded.role, role };
+    }
+    next();
+  });
 }
 
 function requireRoles(...allowedRoles) {
