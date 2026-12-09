@@ -1,5 +1,6 @@
 const express = require("express");
 const { authenticateToken, requireRoles } = require("../middleware");
+const { loadOffDayContext, isOffDayOn, todayBdStr, dateOnlyUtc, toDateStr } = require("../offday-utils");
 
 function createDepartmentsRouter(prisma) {
   const router = express.Router();
@@ -137,6 +138,255 @@ function createDepartmentsRouter(prisma) {
       });
 
       return res.status(200).json(requests);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==========================================
+  // DAY-OFF REQUESTS (ROSTER EMPLOYEE -> DEPT HEAD)
+  // ==========================================
+
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const addDaysStr = (dateStr, days) => {
+    const d = dateOnlyUtc(dateStr);
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().slice(0, 10);
+  };
+  const isValidDateStr = (v) => typeof v === "string" && DATE_RE.test(v) && !Number.isNaN(dateOnlyUtc(v).getTime()) && toDateStr(dateOnlyUtc(v)) === v;
+
+  async function getCallerScope(req) {
+    const organizationId = req.user.organizationId;
+    const callerUserId = req.user.userId;
+    const userRole = req.user.role;
+    const callerUser = await prisma.user.findUnique({
+      where: { id: callerUserId },
+      select: { role: true, permissions: true, email: true, organization: { select: { ownerEmail: true } } },
+    });
+    const perms = Array.isArray(callerUser?.permissions) ? callerUser.permissions : [];
+    const isOrgOwnerEmail = Boolean(
+      callerUser?.organization?.ownerEmail && callerUser?.email && callerUser.organization.ownerEmail.toLowerCase() === callerUser.email.toLowerCase()
+    );
+    const isManager =
+      ["OWNER", "ADMIN", "HR", "PLATFORM_ADMIN"].includes(userRole) ||
+      isOrgOwnerEmail ||
+      callerUser?.role === "ADMIN" ||
+      callerUser?.role === "HR" ||
+      perms.includes("departments.manage");
+    const headedDepts = await prisma.department.findMany({
+      where: { organizationId, headUserId: callerUserId },
+      select: { id: true },
+    });
+    return { isManager, headedDeptIds: headedDepts.map((d) => d.id) };
+  }
+
+  const dayOffInclude = {
+    user: {
+      select: {
+        id: true,
+        fullName: true,
+        employeeId: true,
+        avatarUrl: true,
+        departmentId: true,
+        rosterOffDays: true,
+        department: { select: { id: true, name: true, headUserId: true } },
+      },
+    },
+  };
+
+  const serializeDayOff = (r) => ({
+    ...r,
+    offDate: toDateStr(r.offDate),
+    workDate: r.workDate ? toDateStr(r.workDate) : null,
+  });
+
+  // GET /api/departments/dayoff-requests  (?mine=true, ?status=PENDING)
+  // Employee: own | Dept Head: own departments | Admin/HR: whole organization
+  router.get("/dayoff-requests", async (req, res, next) => {
+    try {
+      const organizationId = req.user.organizationId;
+      const callerUserId = req.user.userId;
+      const isMineOnly = req.query.mine === "true" || req.query.personal === "true";
+      const where = { organizationId };
+
+      if (isMineOnly) {
+        where.userId = callerUserId;
+      } else {
+        const scope = await getCallerScope(req);
+        if (!scope.isManager) {
+          if (scope.headedDeptIds.length > 0) where.user = { departmentId: { in: scope.headedDeptIds } };
+          else where.userId = callerUserId;
+        }
+      }
+      if (req.query.status && req.query.status !== "ALL") where.status = String(req.query.status);
+
+      const rows = await prisma.dayOffRequest.findMany({
+        where,
+        include: dayOffInclude,
+        orderBy: [{ createdAt: "desc" }],
+        take: 500,
+      });
+      return res.status(200).json(rows.map(serializeDayOff));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/departments/dayoff-requests  { offDate, workDate?, reason }
+  router.post("/dayoff-requests", async (req, res, next) => {
+    try {
+      const organizationId = req.user.organizationId;
+      const callerUserId = req.user.userId;
+      const offDate = String(req.body?.offDate || "").trim();
+      const workDateRaw = String(req.body?.workDate || "").trim();
+      const workDate = workDateRaw || null;
+      const reason = String(req.body?.reason || "").trim();
+
+      if (!isValidDateStr(offDate)) return res.status(400).json({ message: "Please select a valid day-off date." });
+      if (workDate && !isValidDateStr(workDate)) return res.status(400).json({ message: "Please select a valid swap working date." });
+      if (!reason) return res.status(400).json({ message: "Please write a reason for the day-off request." });
+
+      const user = await prisma.user.findFirst({
+        where: { id: callerUserId, organizationId },
+        select: {
+          id: true,
+          departmentId: true,
+          rosterOffDays: true,
+          organization: { select: { hasRosterDuty: true, rosterDepartmentIds: true, weekendDays: true } },
+        },
+      });
+      if (!user) return res.status(404).json({ message: "User not found." });
+
+      const rosterDeptIds = Array.isArray(user.organization?.rosterDepartmentIds) ? user.organization.rosterDepartmentIds : [];
+      const isRosterEmp = Boolean(user.organization?.hasRosterDuty && user.departmentId && rosterDeptIds.includes(user.departmentId));
+      if (!isRosterEmp) {
+        return res.status(403).json({ message: "Day-off requests are only available for roster employees." });
+      }
+
+      const today = todayBdStr();
+      const maxDate = addDaysStr(today, 90);
+      if (offDate < today) return res.status(400).json({ message: "Day-off date cannot be in the past." });
+      if (offDate > maxDate) return res.status(400).json({ message: "Day-off can be requested up to 90 days ahead." });
+      if (workDate) {
+        if (workDate === offDate) return res.status(400).json({ message: "Swap working date must be different from the day-off date." });
+        if (workDate < today) return res.status(400).json({ message: "Swap working date cannot be in the past." });
+        if (workDate > maxDate) return res.status(400).json({ message: "Swap working date can be up to 90 days ahead." });
+      }
+
+      const orgWeekends = Array.isArray(user.organization?.weekendDays) && user.organization.weekendDays.length > 0 ? user.organization.weekendDays : ["Friday"];
+      const rangeStart = workDate && workDate < offDate ? workDate : offDate;
+      const rangeEnd = workDate && workDate > offDate ? workDate : offDate;
+      const ctx = await loadOffDayContext(prisma, [user.id], rangeStart, rangeEnd);
+
+      if (isOffDayOn(ctx, user.id, offDate, user.rosterOffDays, orgWeekends)) {
+        return res.status(400).json({ message: "This date is already your day-off." });
+      }
+      if (workDate) {
+        const isWeeklyOff = isOffDayOn(ctx, user.id, workDate, user.rosterOffDays, orgWeekends);
+        if (!isWeeklyOff || ctx.dayOff.get(user.id)?.has(workDate)) {
+          return res.status(400).json({ message: "Swap working date must be one of your regular weekly off-days." });
+        }
+      }
+
+      const dateList = [dateOnlyUtc(offDate), ...(workDate ? [dateOnlyUtc(workDate)] : [])];
+      const clash = await prisma.dayOffRequest.findFirst({
+        where: {
+          userId: user.id,
+          status: { in: ["PENDING", "APPROVED"] },
+          OR: [{ offDate: { in: dateList } }, { workDate: { in: dateList } }],
+        },
+        select: { id: true, status: true },
+      });
+      if (clash) {
+        return res.status(400).json({ message: `You already have a ${clash.status.toLowerCase()} day-off request for this date.` });
+      }
+
+      const created = await prisma.dayOffRequest.create({
+        data: {
+          organizationId,
+          userId: user.id,
+          offDate: dateOnlyUtc(offDate),
+          workDate: workDate ? dateOnlyUtc(workDate) : null,
+          reason,
+          status: "PENDING",
+        },
+        include: dayOffInclude,
+      });
+      return res.status(201).json(serializeDayOff(created));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // PATCH /api/departments/dayoff-requests/:id/action  { action: APPROVED | REJECTED | CANCELLED, actionNote? }
+  // Dept Head of the employee's department or Admin/HR approve/reject PENDING requests.
+  // Employee can cancel own PENDING request. Approved requests can be cancelled by Dept Head/Admin only for future dates.
+  router.patch("/dayoff-requests/:id/action", async (req, res, next) => {
+    try {
+      const organizationId = req.user.organizationId;
+      const callerUserId = req.user.userId;
+      const raw = String(req.body?.action || "").toUpperCase();
+      const action = raw === "ACCEPT" ? "APPROVED" : raw === "REJECT" ? "REJECTED" : raw === "CANCEL" ? "CANCELLED" : raw;
+      const actionNote = String(req.body?.actionNote || "").trim() || null;
+      if (!["APPROVED", "REJECTED", "CANCELLED"].includes(action)) {
+        return res.status(400).json({ message: "Invalid action." });
+      }
+
+      const request = await prisma.dayOffRequest.findFirst({
+        where: { id: req.params.id, organizationId },
+        include: { user: { select: { id: true, departmentId: true, rosterOffDays: true } } },
+      });
+      if (!request) return res.status(404).json({ message: "Day-off request not found." });
+
+      const scope = await getCallerScope(req);
+      const isApprover = scope.isManager || (request.user?.departmentId && scope.headedDeptIds.includes(request.user.departmentId));
+      const isOwnRequest = request.userId === callerUserId;
+      const today = todayBdStr();
+      const offDate = toDateStr(request.offDate);
+      const workDate = request.workDate ? toDateStr(request.workDate) : null;
+
+      if (action === "CANCELLED") {
+        if (request.status === "PENDING") {
+          if (!isOwnRequest && !isApprover) return res.status(403).json({ message: "You cannot cancel this request." });
+        } else if (request.status === "APPROVED") {
+          if (!isApprover) return res.status(403).json({ message: "Only the Department Head or HR can cancel an approved day-off." });
+          if (offDate < today || (workDate && workDate < today)) {
+            return res.status(400).json({ message: "Past day-off records cannot be cancelled." });
+          }
+        } else {
+          return res.status(400).json({ message: "This request is already closed." });
+        }
+      } else {
+        if (!isApprover) return res.status(403).json({ message: "Only the Department Head or HR can approve or reject this request." });
+        if (isOwnRequest && !scope.isManager) return res.status(403).json({ message: "You cannot approve your own day-off request." });
+        if (request.status !== "PENDING") return res.status(400).json({ message: "Only pending requests can be approved or rejected." });
+
+        if (action === "APPROVED") {
+          const dateList = [request.offDate, ...(request.workDate ? [request.workDate] : [])];
+          const clash = await prisma.dayOffRequest.findFirst({
+            where: {
+              userId: request.userId,
+              status: "APPROVED",
+              id: { not: request.id },
+              OR: [{ offDate: { in: dateList } }, { workDate: { in: dateList } }],
+            },
+            select: { id: true },
+          });
+          if (clash) return res.status(400).json({ message: "Another approved day-off already covers this date." });
+        }
+      }
+
+      const updated = await prisma.dayOffRequest.update({
+        where: { id: request.id },
+        data: { status: action, actionedById: callerUserId, actionedAt: new Date(), actionNote },
+        include: dayOffInclude,
+      });
+      const messages = {
+        APPROVED: "Day-off approved. It will count as an off-day for that date.",
+        REJECTED: "Day-off request rejected.",
+        CANCELLED: "Day-off request cancelled.",
+      };
+      return res.status(200).json({ success: true, message: messages[action], request: serializeDayOff(updated) });
     } catch (err) {
       next(err);
     }
@@ -423,17 +673,43 @@ function createDepartmentsRouter(prisma) {
         return res.status(404).json({ message: "Employee not found in this department." });
       }
 
-      const updated = await prisma.user.update({
-        where: { id: employeeUserId },
-        data: {
-          rosterOffDays: Array.isArray(rosterOffDays) ? rosterOffDays : [],
-        },
-        select: {
-          id: true,
-          fullName: true,
-          employeeId: true,
-          rosterOffDays: true,
-        },
+      const newOffDays = Array.isArray(rosterOffDays) ? rosterOffDays.map((d) => String(d)) : [];
+      const oldOffDays = Array.isArray(emp.rosterOffDays) ? emp.rosterOffDays : [];
+      const sameDays =
+        newOffDays.length === oldOffDays.length && newOffDays.every((d) => oldOffDays.includes(d));
+
+      // Date-wise history: new off-days apply from today; earlier dates keep the old off-days
+      const today = todayBdStr();
+      const updated = await prisma.$transaction(async (tx) => {
+        if (!sameDays) {
+          const historyCount = await tx.rosterOffDayHistory.count({ where: { userId: emp.id } });
+          if (historyCount === 0) {
+            await tx.rosterOffDayHistory.create({
+              data: {
+                organizationId,
+                userId: emp.id,
+                offDays: oldOffDays,
+                effectiveFrom: dateOnlyUtc("2000-01-01"),
+                changedById: callerUserId,
+                note: "Off-days before first recorded change",
+              },
+            });
+          }
+          await tx.rosterOffDayHistory.create({
+            data: {
+              organizationId,
+              userId: emp.id,
+              offDays: newOffDays,
+              effectiveFrom: dateOnlyUtc(today),
+              changedById: callerUserId,
+            },
+          });
+        }
+        return tx.user.update({
+          where: { id: employeeUserId },
+          data: { rosterOffDays: newOffDays },
+          select: { id: true, fullName: true, employeeId: true, rosterOffDays: true },
+        });
       });
 
       return res.status(200).json({ success: true, employee: updated });

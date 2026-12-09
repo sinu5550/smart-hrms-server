@@ -155,6 +155,8 @@ model User {
   outworkRequests OutworkRequest[]
   hrLoans         HrLoan[]
   rosterShiftRequests RosterShiftRequest[]
+  rosterOffDayHistory RosterOffDayHistory[]
+  dayOffRequests      DayOffRequest[]
 
   @@unique([organizationId, employeeId])
   @@unique([organizationId, phone])
@@ -890,4 +892,43 @@ model SystemUpdateRelease {
 
   @@index([versionCode])
   @@map("system_update_releases")
+}
+
+// Date-wise history of weekly roster off-days (created by schema-guard; additive only)
+model RosterOffDayHistory {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String?  @map("organization_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  offDays        Json     @default("[]") @map("off_days")
+  effectiveFrom  DateTime @map("effective_from") @db.Date
+  changedById    String?  @map("changed_by_id") @db.Uuid
+  note           String?  @db.Text
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, effectiveFrom])
+  @@map("roster_offday_history")
+}
+
+// Employee day-off request for a specific date (created by schema-guard; additive only)
+model DayOffRequest {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String?   @map("organization_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  offDate        DateTime  @map("off_date") @db.Date
+  workDate       DateTime? @map("work_date") @db.Date // optional: weekly off-day the employee will work instead
+  reason         String?   @db.Text
+  status         String    @default("PENDING") @db.VarChar(20) // PENDING, APPROVED, REJECTED, CANCELLED
+  actionedById   String?   @map("actioned_by_id") @db.Uuid
+  actionedAt     DateTime? @map("actioned_at")
+  actionNote     String?   @map("action_note") @db.Text
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, offDate])
+  @@index([organizationId, status])
+  @@map("day_off_requests")
 }

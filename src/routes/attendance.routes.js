@@ -10,6 +10,7 @@ const {
   requireManagerOrDeptHead,
 } = require("../middleware");
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
+const { loadOffDayContext, isOffDayOn, effectiveWeeklyOffDays, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
 
 function createAttendanceRouter(prisma) {
   const router = express.Router();
@@ -251,15 +252,20 @@ function createAttendanceRouter(prisma) {
         });
       }
 
-      const rosterDetails = isRosterEmployee
-        ? {
-            isRosterEmployee: true,
-            shiftName: shiftInfo?.shiftName || "Standard Shift",
-            startTime: shiftInfo?.startTime || "09:00",
-            endTime: shiftInfo?.endTime || "18:00",
-            offDays: Array.isArray(user?.rosterOffDays) ? user.rosterOffDays : [],
-          }
-        : null;
+      let rosterDetails = null;
+      if (isRosterEmployee) {
+        const todayStr = todayBdStr();
+        const offCtx = await loadOffDayContext(prisma, [req.user.userId], todayStr, todayStr);
+        rosterDetails = {
+          isRosterEmployee: true,
+          shiftName: shiftInfo?.shiftName || "Standard Shift",
+          startTime: shiftInfo?.startTime || "09:00",
+          endTime: shiftInfo?.endTime || "18:00",
+          offDays: weeklyOffDaysOn(offCtx, req.user.userId, todayStr, Array.isArray(user?.rosterOffDays) ? user.rosterOffDays : []),
+          approvedDayOffToday: Boolean(offCtx.dayOff.get(req.user.userId)?.has(todayStr)),
+          swapWorkToday: Boolean(offCtx.workSwap.get(req.user.userId)?.has(todayStr)),
+        };
+      }
 
       // Check if user has an active/pending/approved outwork request today
       const todayStartUtc = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 0, 0, 0, 0));
@@ -1330,9 +1336,10 @@ function createAttendanceRouter(prisma) {
         }).format(d);
       };
 
-      const empCustomOffDays = Array.isArray(user.rosterOffDays) && user.rosterOffDays.length > 0 ? user.rosterOffDays : null;
       const orgWeekends = Array.isArray(org?.weekendDays) && org.weekendDays.length > 0 ? org.weekendDays : ["Friday"];
-      const effectiveOffDays = empCustomOffDays || orgWeekends;
+      // Date-wise off-days (history + approved day-off requests); unchanged behaviour when none exist
+      const offDayCtx = await loadOffDayContext(prisma, [user.id], startDate, endDate);
+      const effectiveOffDays = effectiveWeeklyOffDays(offDayCtx, user.id, endDate, user.rosterOffDays, orgWeekends);
 
       const nowBdStr = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka" }).format(new Date());
 
@@ -1371,7 +1378,9 @@ function createAttendanceRouter(prisma) {
         const dateStr = d.toISOString().split("T")[0];
         const dayName = dayNames[d.getUTCDay()];
         const isHoliday = holidayDateStrs.has(dateStr);
-        const isWeekend = isDayInList(effectiveOffDays, dayName);
+        const isWeekend = isOffDayOn(offDayCtx, user.id, dateStr, user.rosterOffDays, orgWeekends);
+        const isApprovedDayOff = Boolean(offDayCtx.dayOff.get(user.id)?.has(dateStr));
+        const isSwapWorkDay = Boolean(offDayCtx.workSwap.get(user.id)?.has(dateStr));
         const att = attMap.get(dateStr);
         const isFuture = dateStr > nowBdStr;
 
@@ -1521,6 +1530,8 @@ function createAttendanceRouter(prisma) {
           workHoursFormatted: workMins > 0 ? `${Math.floor(workMins / 60)}h ${workMins % 60}m` : "—",
           overtimeMinutes: otMins,
           holidayName: holidayDateStrs.get(dateStr) || null,
+          approvedDayOff: isApprovedDayOff,
+          swapWorkDay: isSwapWorkDay,
         });
       }
 
@@ -1761,18 +1772,16 @@ function createAttendanceRouter(prisma) {
         });
       };
 
+      // Date-wise off-day context for all employees in the report
+      const offDayCtx = await loadOffDayContext(prisma, employees.map((e) => e.id), startDate, endDate);
+
       // 5. Aggregate summary per employee
       const summaryRows = employees.map((emp, index) => {
         const isRosterEmp = hasRoster && emp.departmentId && rosterDeptIds.includes(emp.departmentId);
-        const empCustomOffDays = Array.isArray(emp.rosterOffDays) && emp.rosterOffDays.length > 0
-          ? emp.rosterOffDays
-          : null;
         const orgWeekends = Array.isArray(orgWeekendDays) && orgWeekendDays.length > 0
           ? orgWeekendDays
           : ["Friday"];
-
-        // Effective off-days: If employee has custom designated off-days assigned, always respect them; otherwise fallback to organization weekends
-        const effectiveOffDays = empCustomOffDays || orgWeekends;
+        // Off-days are resolved per date (history + approved day-off requests) via offDayCtx
 
         const userAtts = userAttMap.get(emp.id) || new Map();
 
@@ -1807,7 +1816,7 @@ function createAttendanceRouter(prisma) {
         // Check each calendar day
         for (const cal of calendarDates) {
           const isHoliday = holidayDateStrs.has(cal.dateStr);
-          const isWeekend = isDayInList(effectiveOffDays, cal.dayName);
+          const isWeekend = isOffDayOn(offDayCtx, emp.id, cal.dateStr, emp.rosterOffDays, orgWeekends);
 
           // Check if employee had approved leave on this date
           const calTime = new Date(cal.dateStr).getTime();

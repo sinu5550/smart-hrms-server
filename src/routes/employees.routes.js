@@ -5,6 +5,7 @@ const https = require("https");
 const multer = require("multer");
 const { authenticateToken, requireRoles, requireManagerOrDeptHead } = require("../middleware");
 const { sendDeviceCommandViaTunnel } = require("../device-tunnel");
+const { loadOffDayContext, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
 
 // Helper to push/update employee on all active Hikvision biometric terminals
 async function syncEmployeeToHikvisionDevices(prisma, organizationId, employee) {
@@ -579,9 +580,14 @@ function createEmployeesRouter(prisma) {
       }
 
       const dayOffEmployees = [];
+      const todayStrBd = todayBdStr();
+      const offDayCtx = await loadOffDayContext(prisma, employees.map((e) => e.id), todayStrBd, todayStrBd);
       employees.forEach((emp) => {
         const isRosterEmp = Boolean(orgHasRoster && emp.departmentId && rosterDeptIds.includes(emp.departmentId));
-        const empRosterOffDays = Array.isArray(emp.rosterOffDays) ? emp.rosterOffDays : [];
+        // Weekly off-days valid today (date-wise history), plus approved day-off / swap for today
+        const empRosterOffDays = weeklyOffDaysOn(offDayCtx, emp.id, todayStrBd, Array.isArray(emp.rosterOffDays) ? emp.rosterOffDays : []);
+        const approvedDayOffToday = Boolean(offDayCtx.dayOff.get(emp.id)?.has(todayStrBd));
+        const swapWorkToday = Boolean(offDayCtx.workSwap.get(emp.id)?.has(todayStrBd));
 
         // Check if employee is on approved leave today
         const leaveItem = leavesToday.find((l) => l.userId === emp.id);
@@ -595,6 +601,11 @@ function createEmployeesRouter(prisma) {
         } else if (holidayTitle) {
           isOff = true;
           offType = holidayTitle;
+        } else if (swapWorkToday) {
+          isOff = false; // working today in exchange for an approved day-off
+        } else if (approvedDayOffToday) {
+          isOff = true;
+          offType = "Approved Day Off";
         } else if (isRosterEmp) {
           if (empRosterOffDays.includes(todayDayName)) {
             isOff = true;
