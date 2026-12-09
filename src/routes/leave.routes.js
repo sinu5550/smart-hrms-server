@@ -339,6 +339,16 @@ function createLeaveRouter(prisma) {
       if (!reason || !String(reason).trim()) {
         return res.status(400).json({ message: "Reason for leave is required." });
       }
+      // Limits keep the printed application on one A4 page (same limits as the portal form)
+      if (String(reason).trim().length > 600) {
+        return res.status(400).json({ message: "Reason is too long (maximum 600 characters)." });
+      }
+      if (handoverNote && String(handoverNote).trim().length > 300) {
+        return res.status(400).json({ message: "Handover note is too long (maximum 300 characters)." });
+      }
+      if (contactDuringLeave && String(contactDuringLeave).trim().length > 100) {
+        return res.status(400).json({ message: "Contact during leave is too long (maximum 100 characters)." });
+      }
 
       const matchedType = await resolveLeaveType(organizationId, leaveTypeName);
       if (!matchedType) {
