@@ -79,36 +79,61 @@ function createLeaveRouter(prisma) {
   }
 
   // GET /api/leave/handover-candidates
-  // Colleagues from the caller's OWN department only (for optional work handover)
+  // Work handover candidates for an applicant:
+  // - Everyone: active colleagues of their OWN department
+  // - Department Heads only: additionally the heads of ALL other departments
+  async function getHandoverCandidates(organizationId, applicantId) {
+    const me = await prisma.user.findUnique({ where: { id: applicantId }, select: { departmentId: true } });
+    const headedCount = await prisma.department.count({ where: { organizationId, headUserId: applicantId } });
+    const isApplicantHead = headedCount > 0;
+
+    const select = {
+      id: true,
+      fullName: true,
+      employeeId: true,
+      avatarUrl: true,
+      designation: { select: { name: true } },
+      department: { select: { name: true } },
+    };
+    const activeFilter = { organizationId, isDeleted: false, id: { not: applicantId }, status: { notIn: ["RESIGNED", "TERMINATED"] } };
+
+    const colleagues = me?.departmentId
+      ? await prisma.user.findMany({ where: { ...activeFilter, departmentId: me.departmentId }, select })
+      : [];
+    colleagues.sort((a, b) =>
+      (a.employeeId || "").localeCompare(b.employeeId || "", undefined, { numeric: true, sensitivity: "base" })
+    );
+    const result = colleagues.map((c) => ({ ...c, group: "DEPARTMENT", headOf: null }));
+
+    if (isApplicantHead) {
+      const depts = await prisma.department.findMany({
+        where: { organizationId, headUserId: { not: null } },
+        select: { name: true, headUserId: true },
+        orderBy: { name: "asc" },
+      });
+      const headIds = Array.from(new Set(depts.map((d) => d.headUserId).filter((id) => id && id !== applicantId)));
+      const heads = headIds.length
+        ? await prisma.user.findMany({ where: { ...activeFilter, id: { in: headIds } }, select })
+        : [];
+      const already = new Set(result.map((r) => r.id));
+      for (const h of heads) {
+        const headOf = depts.filter((d) => d.headUserId === h.id).map((d) => d.name).join(", ");
+        if (already.has(h.id)) {
+          const existing = result.find((r) => r.id === h.id);
+          if (existing) existing.headOf = headOf;
+          continue;
+        }
+        result.push({ ...h, group: "DEPT_HEAD", headOf });
+      }
+    }
+    return result;
+  }
+
+  // GET /api/leave/handover-candidates
   router.get("/handover-candidates", async (req, res, next) => {
     try {
-      const organizationId = req.user.organizationId;
-      const me = await prisma.user.findUnique({
-        where: { id: req.user.userId },
-        select: { departmentId: true },
-      });
-      if (!me?.departmentId) return res.status(200).json([]);
-
-      const colleagues = await prisma.user.findMany({
-        where: {
-          organizationId,
-          departmentId: me.departmentId,
-          isDeleted: false,
-          id: { not: req.user.userId },
-          status: { notIn: ["RESIGNED", "TERMINATED"] },
-        },
-        select: {
-          id: true,
-          fullName: true,
-          employeeId: true,
-          avatarUrl: true,
-          designation: { select: { name: true } },
-        },
-      });
-      colleagues.sort((a, b) =>
-        (a.employeeId || "").localeCompare(b.employeeId || "", undefined, { numeric: true, sensitivity: "base" })
-      );
-      return res.status(200).json(colleagues);
+      const list = await getHandoverCandidates(req.user.organizationId, req.user.userId);
+      return res.status(200).json(list);
     } catch (err) {
       next(err);
     }
@@ -365,23 +390,12 @@ function createLeaveRouter(prisma) {
       // Optional work handover: only to an active colleague of the SAME department
       let validHandoverId = null;
       if (handoverToId) {
-        const me = await prisma.user.findUnique({ where: { id: userId }, select: { departmentId: true } });
-        const colleague = me?.departmentId
-          ? await prisma.user.findFirst({
-              where: {
-                id: String(handoverToId),
-                organizationId,
-                departmentId: me.departmentId,
-                isDeleted: false,
-                NOT: { id: userId },
-              },
-              select: { id: true },
-            })
-          : null;
-        if (!colleague) {
-          return res.status(400).json({ message: "Handover colleague must be from your own department." });
+        const candidates = await getHandoverCandidates(organizationId, userId);
+        const match = candidates.find((c) => c.id === String(handoverToId));
+        if (!match) {
+          return res.status(400).json({ message: "Handover person must be from your department (or a department head, for department heads)." });
         }
-        validHandoverId = colleague.id;
+        validHandoverId = match.id;
       }
 
       const created = await prisma.leaveRequest.create({
