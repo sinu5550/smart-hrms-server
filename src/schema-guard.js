@@ -15,6 +15,11 @@ const ADDITIVE_COLUMNS = [
   { table: "leave_requests", column: "handover_to_id", ddl: "UUID" },
   { table: "leave_requests", column: "handover_note", ddl: "TEXT" },
   { table: "leave_requests", column: "contact_during_leave", ddl: "TEXT" },
+  // leave_requests: cancellation audit (full or specific dates cancelled after approval)
+  { table: "leave_requests", column: "cancelled_dates", ddl: "JSONB" },
+  { table: "leave_requests", column: "cancel_note", ddl: "TEXT" },
+  { table: "leave_requests", column: "cancelled_by_id", ddl: "UUID" },
+  { table: "leave_requests", column: "cancelled_at", ddl: "TIMESTAMP(3)" },
 ];
 
 // New tables (created only when missing; never altered or dropped)

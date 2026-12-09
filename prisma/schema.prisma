@@ -328,6 +328,10 @@ model LeaveRequest {
   handoverToId   String?     @map("handover_to_id") @db.Uuid
   handoverNote   String?     @map("handover_note") @db.Text
   contactDuringLeave String? @map("contact_during_leave") @db.Text
+  cancelledDates Json?       @map("cancelled_dates") // Dates cancelled after approval ["YYYY-MM-DD", ...]
+  cancelNote     String?     @map("cancel_note") @db.Text
+  cancelledById  String?     @map("cancelled_by_id") @db.Uuid
+  cancelledAt    DateTime?   @map("cancelled_at")
   createdAt      DateTime    @default(now()) @map("created_at")
   updatedAt      DateTime    @updatedAt @map("updated_at")
 

@@ -1,4 +1,5 @@
 const express = require("express");
+const { Prisma } = require("@prisma/client");
 const { authenticateToken, requireRoles } = require("../middleware");
 
 function createLeaveRouter(prisma) {
@@ -526,6 +527,135 @@ function createLeaveRouter(prisma) {
       });
 
       return res.status(200).json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // PATCH /api/leave/:id/cancel
+  // Cancel a leave after approval (e.g. employee came to office), fully or only specific dates.
+  //   body: { cancelDates?: ["YYYY-MM-DD"], reason }   (no cancelDates = cancel the whole leave)
+  // - HR / Admin / Owner (or attendance.manage) and the employee's Department Head can cancel APPROVED or PENDING leave.
+  // - The employee can withdraw their own PENDING leave.
+  // The record is never deleted: cancelled dates, who and why are kept for audit; balances update automatically.
+  router.patch("/:id/cancel", async (req, res, next) => {
+    try {
+      const { id } = req.params;
+      const organizationId = req.user.organizationId;
+      const callerUserId = req.user.userId;
+      const userRole = req.user.role;
+      const reason = String(req.body?.reason || "").trim();
+      const requestedDates = normalizeDateList(req.body?.cancelDates);
+
+      const existing = await prisma.leaveRequest.findFirst({
+        where: { id, organizationId },
+        include: { user: { select: { id: true, departmentId: true } } },
+      });
+      if (!existing) return res.status(404).json({ message: "Leave request not found." });
+      if (!["APPROVED", "PENDING"].includes(existing.status)) {
+        return res.status(400).json({ message: "Only approved or pending leave can be cancelled." });
+      }
+
+      const callerUser = await prisma.user.findUnique({
+        where: { id: callerUserId },
+        select: { role: true, email: true, permissions: true, organization: { select: { ownerEmail: true } } },
+      });
+      const perms = Array.isArray(callerUser?.permissions) ? callerUser.permissions : [];
+      const isManager = Boolean(
+        ["OWNER", "PLATFORM_ADMIN", "ADMIN", "HR"].includes(userRole) ||
+          ["OWNER", "ADMIN", "HR"].includes(callerUser?.role) ||
+          (callerUser?.organization?.ownerEmail && callerUser?.email?.toLowerCase() === callerUser.organization.ownerEmail.toLowerCase()) ||
+          perms.includes("attendance.manage")
+      );
+      let isDeptHead = false;
+      if (!isManager && existing.user?.departmentId) {
+        isDeptHead = Boolean(
+          await prisma.department.findFirst({
+            where: { id: existing.user.departmentId, organizationId, headUserId: callerUserId },
+            select: { id: true },
+          })
+        );
+      }
+      const isOwnLeave = existing.userId === callerUserId;
+      const canCancel = isManager || (isDeptHead && !isOwnLeave) || (isOwnLeave && existing.status === "PENDING");
+      if (!canCancel) {
+        return res.status(403).json({
+          message: existing.status === "APPROVED"
+            ? "Approved leave can only be cancelled by HR, Admin or your Department Head."
+            : "You are not allowed to cancel this leave.",
+        });
+      }
+      if (existing.status === "APPROVED" && !reason) {
+        return res.status(400).json({ message: "Please write a reason for cancelling this approved leave." });
+      }
+
+      // All dates currently covered by this leave
+      const startStr = existing.startDate.toISOString().slice(0, 10);
+      const endStr = existing.endDate.toISOString().slice(0, 10);
+      let currentDates = normalizeDateList(existing.leaveDates);
+      if (currentDates.length === 0) {
+        currentDates = [];
+        for (let d = new Date(`${startStr}T00:00:00Z`); d <= new Date(`${endStr}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
+          currentDates.push(d.toISOString().slice(0, 10));
+        }
+      }
+
+      const isPartial = requestedDates.length > 0 && requestedDates.length < currentDates.length;
+      if (requestedDates.some((d) => !currentDates.includes(d))) {
+        return res.status(400).json({ message: "Selected dates must be within this leave." });
+      }
+
+      const previouslyCancelled = normalizeDateList(existing.cancelledDates);
+      const stamp = new Date();
+      const auditLine = `[${isPartial ? "PARTIAL CANCEL" : "CANCELLED"} ${stamp.toISOString().slice(0, 10)}] ${reason || "Withdrawn"}`;
+      const cancelNote = existing.cancelNote ? `${existing.cancelNote}\n${auditLine}` : auditLine;
+
+      let data;
+      if (!isPartial) {
+        data = {
+          status: "CANCELLED",
+          cancelledDates: normalizeDateList([...previouslyCancelled, ...currentDates]),
+          cancelNote,
+          cancelledById: callerUserId,
+          cancelledAt: stamp,
+        };
+      } else {
+        const remaining = currentDates.filter((d) => !requestedDates.includes(d));
+        const first = remaining[0];
+        const last = remaining[remaining.length - 1];
+        const continuous =
+          Math.round((new Date(last).getTime() - new Date(first).getTime()) / 86400000) + 1 === remaining.length;
+        // Keep the same day-weight per date (normally 1 day per date)
+        const perDate = Number(existing.totalDays || currentDates.length) / currentDates.length;
+        data = {
+          startDate: new Date(`${first}T00:00:00Z`),
+          endDate: new Date(`${last}T00:00:00Z`),
+          leaveDates: continuous ? null : remaining,
+          totalDays: Math.round(perDate * remaining.length * 100) / 100,
+          cancelledDates: normalizeDateList([...previouslyCancelled, ...requestedDates]),
+          cancelNote,
+          cancelledById: callerUserId,
+          cancelledAt: stamp,
+        };
+        if (data.leaveDates === null) data.leaveDates = Prisma.DbNull;
+      }
+
+      const updated = await prisma.leaveRequest.update({
+        where: { id },
+        data,
+        include: {
+          leaveType: true,
+          user: { select: { id: true, fullName: true, employeeId: true, department: { select: { name: true } } } },
+        },
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: isPartial
+          ? `${requestedDates.length} day(s) cancelled. Remaining leave: ${updated.totalDays} day(s).`
+          : "Leave cancelled.",
+        request: updated,
+      });
     } catch (err) {
       next(err);
     }
