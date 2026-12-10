@@ -97,6 +97,7 @@ function createPayrollRouter(prisma) {
         lateDeductionBase: pick(b.lateDeductionBase, ["BASIC", "GROSS"], current.lateDeductionBase),
         absentDeductionBase: pick(b.absentDeductionBase, ["BASIC", "GROSS"], current.absentDeductionBase),
         existingEmployeeDivisor: pick(b.existingEmployeeDivisor, ["WORKING_DAYS", "CALENDAR_DAYS", "FIXED_30"], current.existingEmployeeDivisor),
+        newJoinerDivisor: pick(b.newJoinerDivisor, ["WORKING_DAYS", "CALENDAR_DAYS"], current.newJoinerDivisor),
         deductUnpaidLeave: b.deductUnpaidLeave != null ? Boolean(b.deductUnpaidLeave) : current.deductUnpaidLeave,
         overtimeEnabled: b.overtimeEnabled != null ? Boolean(b.overtimeEnabled) : current.overtimeEnabled,
         overtimeRequiresApproval: b.overtimeRequiresApproval != null ? Boolean(b.overtimeRequiresApproval) : current.overtimeRequiresApproval,

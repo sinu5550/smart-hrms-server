@@ -1,10 +1,11 @@
 // Payroll calculation engine (Bangladesh Labour Act oriented, every rule configurable per organization).
 //
 // Salary for a month:
-//   Earned gross   = gross salary, or for a NEW JOINER (joined after the 1st): gross / calendar days * days from joining
+//   Earned gross   = gross salary, or for a NEW JOINER (joined after the 1st):
+//                    gross / working days * working days from joining (default) or gross / calendar days * days from joining
 //   Per-day rate   = (gross or basic) / divisor
-//                    divisor: new joiner -> calendar days of the month;
-//                             existing employee -> working days of the month (default) / calendar days / 30
+//                    divisor: new joiner -> working days of the month (default) / calendar days;
+//                             existing employee -> calendar days of the month (default: 28/29/30/31) / working days / 30
 //   Absent         = absent days * per-day rate
 //   Unpaid leave   = unpaid-leave days * per-day rate
 //   Late           = floor(late days / N) * per-day rate (late = punch-in after shift grace + extra payroll grace)
@@ -19,9 +20,10 @@ const { loadOffDayContext, isOffDayOn } = require("../offday-utils");
 const DEFAULT_PAYROLL_SETTINGS = {
   lateExtraGraceMins: 15, // extra minutes on top of each shift's grace before a late counts for salary
   lateDaysPerDeduction: 3, // every N payroll-late days = 1 day salary deducted (0 = no late deduction)
-  lateDeductionBase: "BASIC", // BASIC | GROSS
+  lateDeductionBase: "GROSS", // BASIC | GROSS
   absentDeductionBase: "GROSS", // BASIC | GROSS
-  existingEmployeeDivisor: "WORKING_DAYS", // WORKING_DAYS | CALENDAR_DAYS | FIXED_30
+  existingEmployeeDivisor: "CALENDAR_DAYS", // CALENDAR_DAYS | WORKING_DAYS | FIXED_30
+  newJoinerDivisor: "WORKING_DAYS", // WORKING_DAYS | CALENDAR_DAYS (first month of a new joiner)
   deductUnpaidLeave: true,
   overtimeEnabled: true,
   overtimeRequiresApproval: true,
@@ -271,7 +273,11 @@ function computeSlip({ emp, structure, facts, settings, overrides = {}, adjustme
   // Divisor for per-day rate
   let divisor;
   let divisorLabel;
-  if (joinedThisMonth) {
+  const joinerByWorkingDays = settings.newJoinerDivisor !== "CALENDAR_DAYS";
+  if (joinedThisMonth && joinerByWorkingDays) {
+    divisor = Math.max(1, facts.workingDaysInMonth);
+    divisorLabel = "working days (new joiner)";
+  } else if (joinedThisMonth) {
     divisor = facts.calendarDays;
     divisorLabel = "calendar days (new joiner)";
   } else if (settings.existingEmployeeDivisor === "CALENDAR_DAYS") {
@@ -285,7 +291,10 @@ function computeSlip({ emp, structure, facts, settings, overrides = {}, adjustme
     divisorLabel = "working days";
   }
 
-  const earnedGross = joinedThisMonth ? (gross / facts.calendarDays) * facts.eligibleCalendarDays : gross;
+  // New joiner earns only the days from the joining date
+  const earnedDays = joinedThisMonth ? (joinerByWorkingDays ? facts.eligibleWorkingDays : facts.eligibleCalendarDays) : null;
+  const earnedOf = joinedThisMonth ? (joinerByWorkingDays ? Math.max(1, facts.workingDaysInMonth) : facts.calendarDays) : null;
+  const earnedGross = joinedThisMonth ? Math.min(gross, (gross / earnedOf) * earnedDays) : gross;
   const absentRate = (settings.absentDeductionBase === "BASIC" ? basic : gross) / divisor;
   const lateRate = (settings.lateDeductionBase === "GROSS" ? gross : basic) / divisor;
 
@@ -359,6 +368,8 @@ function computeSlip({ emp, structure, facts, settings, overrides = {}, adjustme
       },
       attendance: { ...facts },
       joinedThisMonth,
+      earnedDays,
+      earnedOf,
       used: {
         absentDays,
         unpaidLeaveDays,
