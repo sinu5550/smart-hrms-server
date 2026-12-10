@@ -1,9 +1,11 @@
 const express = require("express");
 const { authenticateToken, requireRoles } = require("../middleware");
+const { publishOnChange } = require("../realtime");
 const { loadOffDayContext, isOffDayOn, todayBdStr, dateOnlyUtc, toDateStr } = require("../offday-utils");
 
 function createDepartmentsRouter(prisma) {
   const router = express.Router();
+  router.use(publishOnChange("requests"));
 
   router.use(authenticateToken);
 

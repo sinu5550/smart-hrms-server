@@ -1,9 +1,11 @@
 const express = require("express");
 const { Prisma } = require("@prisma/client");
 const { authenticateToken, requireRoles } = require("../middleware");
+const { publishOnChange } = require("../realtime");
 
 function createLeaveRouter(prisma) {
   const router = express.Router();
+  router.use(publishOnChange("leave"));
   router.use(authenticateToken);
 
   // Helper to ensure default leave types exist for the organization

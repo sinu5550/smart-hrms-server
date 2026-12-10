@@ -4,6 +4,7 @@ const bcrypt = require("bcrypt");
 const https = require("https");
 const multer = require("multer");
 const { authenticateToken, requireRoles, requireManagerOrDeptHead } = require("../middleware");
+const { publishOnChange } = require("../realtime");
 const { sendDeviceCommandViaTunnel } = require("../device-tunnel");
 const { loadOffDayContext, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
 
@@ -344,6 +345,7 @@ const upload = multer({
 
 function createEmployeesRouter(prisma) {
   const router = express.Router();
+  router.use(publishOnChange("employees"));
 
   router.use(authenticateToken);
   // Department Heads may read the employee LIST (scoped to their own departments, limited fields).

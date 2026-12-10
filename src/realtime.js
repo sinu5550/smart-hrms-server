@@ -5,12 +5,18 @@
 //   event: change   data: {"topic":"payroll"}
 // to every connection of that organization, and the page refetches that data once.
 // A comment line is sent every 25s only to keep proxies from closing an idle connection.
+//
+// Attendance written by devices / ISUP / QR is detected WITHOUT touching that code: while at least one
+// tab is connected, the server asks the database every 3s for "last change time + row count" of the last
+// two days' attendance (one tiny indexed query for all organizations). Only when it moved, the changed
+// employees are looked up and one "attendance" event is pushed. With nobody connected it does nothing.
 
 const express = require("express");
 const { authenticateToken } = require("./middleware");
 
 const HEARTBEAT_MS = 25000;
 const MAX_PER_USER = 10;
+const WATCH_MS = 3000;
 
 // organizationId -> Set<{ res, userId }>
 const clients = new Map();
@@ -20,7 +26,6 @@ function publish(organizationId, topic, extra = {}) {
   if (!set || set.size === 0) return;
   const payload = `event: change\ndata: ${JSON.stringify({ topic, ...extra })}\n\n`;
   for (const c of set) {
-    if (extra.userIds && !extra.userIds.includes(c.userId) && !c.isManager) continue;
     try {
       c.res.write(payload);
     } catch {
@@ -43,7 +48,52 @@ function publishOnChange(topic) {
   };
 }
 
-function createRealtimeRouter() {
+// ---------- attendance watcher ----------
+const lastSeen = new Map(); // organizationId -> { m: ms of max(updated_at), c: row count }
+let watchTimer = null;
+let watching = false;
+
+async function watchTick(prisma) {
+  if (watching || clients.size === 0) return;
+  watching = true;
+  try {
+    const orgs = [...clients.keys()];
+    const rows = await prisma.$queryRaw`
+      SELECT organization_id::text AS org, max(updated_at) AS m, count(*)::int AS c
+      FROM attendances
+      WHERE organization_id = ANY(${orgs}::uuid[]) AND date >= CURRENT_DATE - 1
+      GROUP BY organization_id`;
+    for (const r of rows) {
+      const m = r.m ? new Date(r.m).getTime() : 0;
+      const prev = lastSeen.get(r.org);
+      lastSeen.set(r.org, { m, c: r.c });
+      if (!prev || (prev.m === m && prev.c === r.c)) continue; // first look = baseline only
+      let users = [];
+      if (m > prev.m) {
+        const changed = await prisma.$queryRaw`
+          SELECT DISTINCT user_id::text AS u FROM attendances
+          WHERE organization_id = ${r.org}::uuid AND date >= CURRENT_DATE - 1 AND updated_at > ${new Date(prev.m)}`;
+        users = changed.map((x) => x.u);
+      }
+      publish(r.org, "attendance", { users });
+    }
+    // forget organizations nobody is watching any more
+    for (const org of lastSeen.keys()) if (!clients.has(org)) lastSeen.delete(org);
+  } catch (err) {
+    console.warn("Realtime attendance watcher:", err.message);
+  } finally {
+    watching = false;
+  }
+}
+
+function startWatcher(prisma) {
+  if (watchTimer || !prisma) return;
+  watchTimer = setInterval(() => watchTick(prisma), WATCH_MS);
+  if (watchTimer.unref) watchTimer.unref();
+}
+
+function createRealtimeRouter(prisma) {
+  startWatcher(prisma);
   const router = express.Router();
 
   router.get("/stream", authenticateToken, (req, res) => {

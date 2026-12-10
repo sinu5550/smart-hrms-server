@@ -3,6 +3,7 @@ const crypto = require("crypto");
 const bcrypt = require("bcrypt");
 const nodemailer = require("nodemailer");
 const { authenticateToken, requireRoles, requirePermissions, resolveClientIp } = require("../middleware");
+const { publish } = require("../realtime");
 
 function createOrganizationsRouter(prisma) {
   const router = express.Router();
@@ -576,6 +577,7 @@ function createOrganizationsRouter(prisma) {
         },
       });
 
+      publish(org.id, "registrations");
       return res.status(201).json({
         success: true,
         message: "Registration submitted successfully! HR will review and provision your employee account.",
@@ -585,6 +587,14 @@ function createOrganizationsRouter(prisma) {
       next(err);
     }
   });
+
+  // Tell open HR screens that the registration list changed (one event, after a successful change)
+  const publishRegistrations = (req, res, next) => {
+    res.on("finish", () => {
+      if (res.statusCode < 400 && req.user?.organizationId) publish(req.user.organizationId, "registrations", { origin: String(req.headers["x-client-id"] || "") });
+    });
+    next();
+  };
 
   // 3. GET /api/organizations/registrations
   // Protected endpoint for Owner / Authorized HR to view pending employee registrations
@@ -634,7 +644,7 @@ function createOrganizationsRouter(prisma) {
 
   // 4. PATCH /api/organizations/registrations/:id/status
   // Reject or mark registration as handled
-  router.patch("/registrations/:id/status", authenticateToken, async (req, res, next) => {
+  router.patch("/registrations/:id/status", authenticateToken, publishRegistrations, async (req, res, next) => {
     try {
       const organizationId = req.user.organizationId;
       const userRole = req.user.role;

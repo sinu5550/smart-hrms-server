@@ -1,5 +1,6 @@
 const express = require("express");
 const { authenticateToken, requireRoles, resolveClientIp } = require("../middleware");
+const { publishOnChange } = require("../realtime");
 
 // Helper to determine the organization's attendance date based on dayCutoffHour (Asia/Dhaka)
 async function getOrganizationAttendanceDate(prisma, organizationId, dateInput = new Date()) {
@@ -51,6 +52,7 @@ async function calculateShiftStatus(prisma, organizationId, userId, checkInDate)
 
 function createOutworkRouter(prisma) {
   const router = express.Router();
+  router.use(publishOnChange("outwork"));
   router.use(authenticateToken);
 
   // GET /api/outwork (Admin/HR/Owner sees all in org, Employee sees own)

@@ -1,8 +1,10 @@
 const express = require("express");
 const { authenticateToken, requireRoles } = require("../middleware");
+const { publishOnChange } = require("../realtime");
 
 function createLoansRouter(prisma) {
   const router = express.Router();
+  router.use(publishOnChange("loans"));
   router.use(authenticateToken);
 
   // GET /api/loans (Admin/HR sees all, Employee sees own)

@@ -101,7 +101,7 @@ apiRouter.use("/auth", createAuthRouter(prisma));
 apiRouter.use("/attendance", createAttendanceRouter(prisma));
 apiRouter.use("/employees", createEmployeesRouter(prisma));
 apiRouter.use("/payroll", createPayrollRouter(prisma));
-apiRouter.use("/realtime", createRealtimeRouter());
+apiRouter.use("/realtime", createRealtimeRouter(prisma));
 apiRouter.use("/departments", createDepartmentsRouter(prisma));
 apiRouter.use("/designations", createDesignationsRouter(prisma));
 apiRouter.use("/organizations", createOrganizationsRouter(prisma));
