@@ -1799,7 +1799,7 @@ function createAttendanceRouter(prisma) {
           if (diff <= 0) diff += 24 * 60; // overnight shift
           shiftDutyMins = Math.max(60, diff); // Total shift duty duration as configured
           shiftStartMins = sh * 60 + sm;
-          shiftGrace = empShift.gracePeriodMinutes || 30;
+          shiftGrace = empShift.gracePeriodMinutes ?? 30;
         }
 
         let officeDays = 0;
