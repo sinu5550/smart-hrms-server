@@ -34,6 +34,7 @@ const DEFAULT_PAYROLL_SETTINGS = {
   salarySplit: { basic: 60, houseRent: 30, medical: 5, conveyance: 5 },
   roundNetPay: true,
   employeeView: {
+    showPayslips: true, // false = employees do not see payslips / salary at all
     showBreakdown: false,
     showAttendance: false,
     showDeductions: false,

@@ -1,5 +1,6 @@
 const express = require("express");
 const { authenticateToken } = require("../middleware");
+const { publishOnChange } = require("../realtime");
 const {
   mergeSettings,
   monthBounds,
@@ -28,6 +29,8 @@ const ADJ_CATEGORIES = [
 function createPayrollRouter(prisma) {
   const router = express.Router();
   router.use(authenticateToken);
+  // Every successful change pushes one "payroll" event so open admin / employee screens refresh once
+  router.use(publishOnChange("payroll"));
 
   // ---------- Access ----------
   // Admin / Owner / HR always; other users need the matching permission (payroll.view / payroll.manage / payroll.approve)
@@ -741,6 +744,8 @@ function createPayrollRouter(prisma) {
       const organizationId = req.user.organizationId;
       const settings = await loadSettings(organizationId);
       const v = settings.employeeView;
+      // Company can hide payslips from the employee portal completely
+      if (v.showPayslips === false) return res.json({ hidden: true, slips: [] });
       const slips = await prisma.payrollSlip.findMany({
         where: { organizationId, userId: req.user.userId, status: { in: ["APPROVED", "DISBURSED"] } },
         orderBy: [{ year: "desc" }, { month: "desc" }],
