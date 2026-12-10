@@ -20,10 +20,100 @@ const ADDITIVE_COLUMNS = [
   { table: "leave_requests", column: "cancel_note", ddl: "TEXT" },
   { table: "leave_requests", column: "cancelled_by_id", ddl: "UUID" },
   { table: "leave_requests", column: "cancelled_at", ddl: "TIMESTAMP(3)" },
+  // Employee self-registration: joining date (may be earlier than the registration date)
+  { table: "employee_registrations", column: "joining_date", ddl: "DATE" },
+  // Payroll: organization-level payroll rules (JSON, defaults applied in code)
+  { table: "organizations", column: "payroll_settings", ddl: "JSONB" },
+  // Payroll: extra salary setup fields
+  { table: "salary_structures", column: "other_allowance", ddl: "DECIMAL(12,2) NOT NULL DEFAULT 0" },
+  { table: "salary_structures", column: "payment_mode", ddl: "VARCHAR(20) NOT NULL DEFAULT 'CASH'" },
+  { table: "salary_structures", column: "bank_name", ddl: "TEXT" },
+  { table: "salary_structures", column: "bank_account_no", ddl: "TEXT" },
+  { table: "salary_structures", column: "ot_eligible", ddl: "BOOLEAN NOT NULL DEFAULT TRUE" },
+  { table: "salary_structures", column: "tax_monthly", ddl: "DECIMAL(12,2) NOT NULL DEFAULT 0" },
+  { table: "salary_structures", column: "pf_percent", ddl: "DECIMAL(5,2) NOT NULL DEFAULT 0" },
+  // Payroll: payslip calculation snapshot, manual overrides and approval of overtime
+  { table: "payroll_slips", column: "run_id", ddl: "UUID" },
+  { table: "payroll_slips", column: "breakdown", ddl: "JSONB" },
+  { table: "payroll_slips", column: "overrides", ddl: "JSONB" },
+  { table: "payroll_slips", column: "ot_amount", ddl: "DECIMAL(12,2) NOT NULL DEFAULT 0" },
+  { table: "payroll_slips", column: "ot_approved", ddl: "BOOLEAN NOT NULL DEFAULT FALSE" },
+  { table: "payroll_slips", column: "total_earnings", ddl: "DECIMAL(12,2) NOT NULL DEFAULT 0" },
+  { table: "payroll_slips", column: "total_deductions", ddl: "DECIMAL(12,2) NOT NULL DEFAULT 0" },
+  { table: "payroll_slips", column: "loan_applied", ddl: "BOOLEAN NOT NULL DEFAULT FALSE" },
 ];
 
 // New tables (created only when missing; never altered or dropped)
 const ADDITIVE_TABLES = [
+  {
+    // One payroll run per organization per month (DRAFT -> APPROVED -> DISBURSED)
+    table: "payroll_runs",
+    ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."payroll_runs" (
+      "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      "organization_id" UUID NOT NULL,
+      "year" INT NOT NULL,
+      "month" INT NOT NULL,
+      "status" VARCHAR(20) NOT NULL DEFAULT 'DRAFT',
+      "settings_snapshot" JSONB,
+      "totals" JSONB,
+      "note" TEXT,
+      "generated_by_id" UUID,
+      "generated_at" TIMESTAMP(3),
+      "approved_by_id" UUID,
+      "approved_at" TIMESTAMP(3),
+      "disbursed_by_id" UUID,
+      "disbursed_at" TIMESTAMP(3),
+      "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+    indexes: [
+      `CREATE UNIQUE INDEX IF NOT EXISTS "payroll_runs_org_period_key" ON "${SCHEMA}"."payroll_runs" ("organization_id", "year", "month")`,
+    ],
+  },
+  {
+    // One-off earnings / deductions for a month (advance, arrear, tax, tiffin, bonus, ...)
+    table: "payroll_adjustments",
+    ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."payroll_adjustments" (
+      "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      "organization_id" UUID NOT NULL,
+      "user_id" UUID NOT NULL REFERENCES "${SCHEMA}"."users"("id") ON DELETE CASCADE,
+      "year" INT NOT NULL,
+      "month" INT NOT NULL,
+      "kind" VARCHAR(20) NOT NULL,
+      "category" VARCHAR(40) NOT NULL,
+      "title" TEXT,
+      "amount" DECIMAL(12,2) NOT NULL,
+      "note" TEXT,
+      "created_by_id" UUID,
+      "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+    indexes: [
+      `CREATE INDEX IF NOT EXISTS "payroll_adjustments_org_period_idx" ON "${SCHEMA}"."payroll_adjustments" ("organization_id", "year", "month")`,
+    ],
+  },
+  {
+    // Date-wise salary history (initial setup, increments, corrections); past payslips stay unchanged
+    table: "salary_history",
+    ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."salary_history" (
+      "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      "organization_id" UUID NOT NULL,
+      "user_id" UUID NOT NULL REFERENCES "${SCHEMA}"."users"("id") ON DELETE CASCADE,
+      "effective_from" DATE NOT NULL,
+      "gross_salary" DECIMAL(12,2) NOT NULL,
+      "base_salary" DECIMAL(12,2) NOT NULL,
+      "house_rent" DECIMAL(12,2) NOT NULL DEFAULT 0,
+      "medical_allow" DECIMAL(12,2) NOT NULL DEFAULT 0,
+      "conveyance" DECIMAL(12,2) NOT NULL DEFAULT 0,
+      "other_allowance" DECIMAL(12,2) NOT NULL DEFAULT 0,
+      "change_type" VARCHAR(20) NOT NULL DEFAULT 'SETUP',
+      "note" TEXT,
+      "changed_by_id" UUID,
+      "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+    indexes: [
+      `CREATE INDEX IF NOT EXISTS "salary_history_user_from_idx" ON "${SCHEMA}"."salary_history" ("user_id", "effective_from")`,
+    ],
+  },
   {
     // Date-wise history of an employee's weekly roster off-days, so changing off-days
     // never rewrites how earlier dates were counted.

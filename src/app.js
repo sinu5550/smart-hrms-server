@@ -14,6 +14,7 @@ const { createRolesRouter } = require("./routes/roles.routes");
 const { createSettingsRouter } = require("./routes/settings.routes");
 const { createDevicesRouter } = require("./routes/devices.routes");
 const { createCoreHrRouter } = require("./routes/core-hr.routes");
+const { createPayrollRouter } = require("./routes/payroll.routes");
 const { createOutworkRouter } = require("./routes/outwork.routes");
 const { createLoansRouter } = require("./routes/loans.routes");
 const { createLeaveRouter } = require("./routes/leave.routes");
@@ -98,6 +99,7 @@ apiRouter.use(async (_req, _res, next) => {
 apiRouter.use("/auth", createAuthRouter(prisma));
 apiRouter.use("/attendance", createAttendanceRouter(prisma));
 apiRouter.use("/employees", createEmployeesRouter(prisma));
+apiRouter.use("/payroll", createPayrollRouter(prisma));
 apiRouter.use("/departments", createDepartmentsRouter(prisma));
 apiRouter.use("/designations", createDesignationsRouter(prisma));
 apiRouter.use("/organizations", createOrganizationsRouter(prisma));

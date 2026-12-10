@@ -561,6 +561,7 @@ function createOrganizationsRouter(prisma) {
           nidOrPassport: dto.nidOrPassport || null,
           dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,
           gender: dto.gender || null,
+          joiningDate: /^\d{4}-\d{2}-\d{2}$/.test(String(dto.joiningDate || "")) ? new Date(dto.joiningDate) : null,
           bloodGroup: dto.bloodGroup || null,
           presentAddress: dto.presentAddress || null,
           permanentAddress: dto.permanentAddress || null,

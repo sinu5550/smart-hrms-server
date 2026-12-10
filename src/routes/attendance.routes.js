@@ -1539,7 +1539,8 @@ function createAttendanceRouter(prisma) {
       const monthLabel = `${fullMonthNames[mM - 1]} ${mY}`;
 
       const totalHours = Math.floor(totalWorkMinutes / 60);
-      const totalHoursFormatted = totalHours > 0 ? `${totalHours}h` : `${totalWorkMinutes}m`;
+      const totalRemMins = Math.min(59, Math.round(totalWorkMinutes - totalHours * 60));
+      const totalHoursFormatted = totalHours > 0 ? (totalRemMins > 0 ? `${totalHours}h ${totalRemMins}m` : `${totalHours}h`) : `${totalWorkMinutes}m`;
 
       // Calculate Extra / Less Duty Balance for individual report (Option 1: Total Actual Work - Expected Duty)
       // Expected duty = officeDays * shiftDutyMins
