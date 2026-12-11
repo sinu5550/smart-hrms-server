@@ -3,6 +3,8 @@
 // An employee's off-day for a calendar date is decided by:
 //   1. Weekly off-days valid ON THAT DATE (roster_offday_history; falls back to users.roster_off_days
 //      when no history exists, which keeps every existing report exactly as before), else org weekends.
+//      Employees of a ROSTER department never fall back to org weekends: no off-day assigned = no weekly off-day
+//      (same rule the dashboard already used).
 //   2. Approved day-off requests: the requested date becomes an off-day.
 //   3. Approved swaps: the weekly off-day the employee agreed to work becomes a working day.
 // Changing off-days later only adds a new history row, so earlier dates are never recalculated.
@@ -45,8 +47,20 @@ function dateOnlyUtc(dateStr) {
 
 // Loads everything needed to resolve off-days for the given users within [startStr, endStr].
 async function loadOffDayContext(prisma, userIds, startStr, endStr) {
-  const ctx = { history: new Map(), dayOff: new Map(), workSwap: new Map() };
+  const ctx = { history: new Map(), dayOff: new Map(), workSwap: new Map(), rosterUsers: new Set() };
   if (!Array.isArray(userIds) || userIds.length === 0) return ctx;
+  try {
+    const users = await prisma.user.findMany({
+      where: { id: { in: userIds } },
+      select: { id: true, departmentId: true, organization: { select: { hasRosterDuty: true, rosterDepartmentIds: true } } },
+    });
+    for (const u of users) {
+      const rosterDeptIds = Array.isArray(u.organization?.rosterDepartmentIds) ? u.organization.rosterDepartmentIds : [];
+      if (u.organization?.hasRosterDuty && u.departmentId && rosterDeptIds.includes(u.departmentId)) ctx.rosterUsers.add(u.id);
+    }
+  } catch (err) {
+    console.error("Off-day roster lookup failed:", err.message);
+  }
   try {
     const [historyRows, requests] = await Promise.all([
       prisma.rosterOffDayHistory.findMany({
@@ -97,10 +111,12 @@ function weeklyOffDaysOn(ctx, userId, dateStr, currentOffDays) {
   return chosen;
 }
 
-// Effective weekly list (employee list if any, otherwise organization weekends) for dateStr.
+// Effective weekly list for dateStr: the employee's own list if any; otherwise organization weekends,
+// except roster-department employees, whose off-days come only from the roster (none assigned = none).
 function effectiveWeeklyOffDays(ctx, userId, dateStr, currentOffDays, orgWeekends) {
   const custom = weeklyOffDaysOn(ctx, userId, dateStr, currentOffDays);
-  return custom.length > 0 ? custom : orgWeekends;
+  if (custom.length > 0) return custom;
+  return ctx?.rosterUsers?.has(userId) ? [] : orgWeekends;
 }
 
 // Final answer: is dateStr an off-day for this employee?
