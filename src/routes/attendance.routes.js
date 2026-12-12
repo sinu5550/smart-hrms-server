@@ -968,7 +968,8 @@ function createAttendanceRouter(prisma) {
             date: attendanceDate,
             checkInTime: fallbackCheckInTime,
             checkOutTime: parsedCheckOut || null,
-            currentState: "CHECKED_OUT",
+            // Check-in entered for TODAY without a check-out = still at work (Active); past dates stay closed
+            currentState: parsedCheckIn && !parsedCheckOut && String(date).slice(0, 10) === todayBdStr() ? "CHECKED_IN" : "CHECKED_OUT",
             status: shiftStatus,
             totalWorkMinutes,
             overtimeMinutes,
