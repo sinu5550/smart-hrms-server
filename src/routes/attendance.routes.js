@@ -1613,15 +1613,20 @@ function createAttendanceRouter(prisma) {
   // GET /api/attendance/admin/summary-report
   // Generates per-employee aggregated summary for date range (as in user requirement)
   // GET /api/attendance/admin/punctuality?month=YYYY-MM
-  // Read-only month ranking: on-time days, late days and average arrival per employee.
+  // Read-only month ranking. Present / late are counted exactly like the Individual Report:
+  // working days only (off-days, holidays, leave and manual off-day/absent overrides are skipped),
+  // late = check-in later than the employee's shift start + grace.
   router.get("/admin/punctuality", requireManagerOrDeptHead(prisma), async (req, res, next) => {
     try {
       const organizationId = req.user.organizationId;
       const bdToday = todayBdStr();
       const month = /^\d{4}-\d{2}$/.test(String(req.query.month || "")) ? String(req.query.month) : bdToday.slice(0, 7);
       const [y, m] = month.split("-").map(Number);
+      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      const startStr = `${month}-01`;
+      const endStr = `${month}-${String(lastDay).padStart(2, "0")}`;
       const startUtc = new Date(Date.UTC(y, m - 1, 1));
-      const endUtc = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
+      const endUtc = new Date(Date.UTC(y, m - 1, lastDay, 23, 59, 59, 999));
 
       let eligibleCodes = ["ACTIVE", "ON_PROBATION", "INTERN"];
       try {
@@ -1635,8 +1640,12 @@ function createAttendanceRouter(prisma) {
         // keep defaults
       }
 
-      const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { ownerEmail: true } });
+      const org = await prisma.organization.findUnique({
+        where: { id: organizationId },
+        select: { ownerEmail: true, weekendDays: true },
+      });
       const ownerEmail = (org?.ownerEmail || "").toLowerCase();
+      const orgWeekends = Array.isArray(org?.weekendDays) && org.weekendDays.length > 0 ? org.weekendDays : ["Friday"];
 
       const users = await prisma.user.findMany({
         where: {
@@ -1653,34 +1662,86 @@ function createAttendanceRouter(prisma) {
           employeeId: true,
           fullName: true,
           avatarUrl: true,
+          rosterOffDays: true,
           department: { select: { name: true } },
           designation: { select: { name: true } },
+          shift: { select: { startTime: true, endTime: true, gracePeriodMinutes: true } },
         },
       });
+      const userIds = users.map((u) => u.id);
 
-      const atts = users.length
-        ? await prisma.attendance.findMany({
-            where: { organizationId, userId: { in: users.map((u) => u.id) }, date: { gte: startUtc, lte: endUtc } },
-            select: { userId: true, checkInTime: true, status: true, punchInAddress: true },
-          })
-        : [];
+      const defaultShift =
+        (await prisma.officeSetting.findFirst({ where: { organizationId, isDefault: true } })) ||
+        (await prisma.officeSetting.findFirst({ where: { organizationId } }));
+
+      const [atts, leaves, holidays, offDayCtx] = userIds.length
+        ? await Promise.all([
+            prisma.attendance.findMany({
+              where: { organizationId, userId: { in: userIds }, date: { gte: startUtc, lte: endUtc } },
+              select: { userId: true, date: true, checkInTime: true, punchInAddress: true, lateReasonStatus: true },
+            }),
+            prisma.leaveRequest.findMany({
+              where: { organizationId, userId: { in: userIds }, status: "APPROVED", startDate: { lte: endUtc }, endDate: { gte: startUtc } },
+              select: { userId: true, startDate: true, endDate: true, leaveDates: true },
+            }),
+            prisma.holiday.findMany({
+              where: { organizationId, fromDate: { lte: endUtc }, toDate: { gte: startUtc } },
+              select: { fromDate: true, toDate: true },
+            }),
+            loadOffDayContext(prisma, userIds, startStr, endStr),
+          ])
+        : [[], [], [], null];
+
+      const holidaySet = new Set();
+      for (const h of holidays) {
+        for (let d = new Date(h.fromDate); d <= new Date(h.toDate); d.setUTCDate(d.getUTCDate() + 1)) {
+          holidaySet.add(d.toISOString().slice(0, 10));
+        }
+      }
+      const onLeave = (userId, dateStr) =>
+        leaves.some((l) => {
+          if (l.userId !== userId) return false;
+          if (Array.isArray(l.leaveDates) && l.leaveDates.length > 0) return l.leaveDates.includes(dateStr);
+          const t = new Date(dateStr).getTime();
+          return t >= new Date(l.startDate).getTime() && t <= new Date(l.endDate).getTime();
+        });
 
       const byUser = new Map();
       for (const a of atts) {
-        if (a.punchInAddress && a.punchInAddress.includes("[OVERRIDE:")) continue; // manual overrides are not punctuality data
         if (!byUser.has(a.userId)) byUser.set(a.userId, []);
         byUser.get(a.userId).push(a);
       }
 
       const rows = users.map((u) => {
-        const list = byUser.get(u.id) || [];
-        // Late follows the status the system stored at punch time (covers roster / daily shifts)
-        const late = list.filter((a) => a.status === "LATE").length;
-        const present = list.length;
-        const onTime = present - late;
-        const avgMins = present > 0
-          ? Math.round(list.reduce((sum, a) => { const t = new Date(a.checkInTime); return sum + ((t.getUTCHours() + 6) % 24) * 60 + t.getUTCMinutes(); }, 0) / present)
-          : null;
+        const shift = u.shift || defaultShift;
+        let startMins = 9 * 60;
+        let grace = 30;
+        if (shift?.startTime && shift?.endTime) {
+          const [sh, sm] = shift.startTime.split(":").map(Number);
+          startMins = sh * 60 + sm;
+          grace = shift.gracePeriodMinutes ?? 30;
+        }
+
+        let onTime = 0;
+        let late = 0;
+        let inSum = 0;
+        for (const a of byUser.get(u.id) || []) {
+          const dateStr = new Date(a.date).toISOString().slice(0, 10);
+          const note = a.punchInAddress || "";
+          if (note.includes("[OVERRIDE:ABSENT]") || note.includes("[OVERRIDE:OFF_DAY]") || note.includes("[OVERRIDE:OFF_DAY_DUTY]")) continue;
+          if (onLeave(u.id, dateStr)) continue;
+          if (isOffDayOn(offDayCtx, u.id, dateStr, u.rosterOffDays, orgWeekends)) continue; // off-day duty
+          if (holidaySet.has(dateStr)) continue;
+          if (a.lateReasonStatus === "REJECTED") continue; // counted as absent in reports
+
+          const t = new Date(a.checkInTime);
+          const mins = ((t.getUTCHours() + 6) % 24) * 60 + t.getUTCMinutes();
+          inSum += mins;
+          if (mins - startMins > grace) late++;
+          else onTime++;
+        }
+        const present = onTime + late;
+        const avgMins = present > 0 ? Math.round(inSum / present) : null;
         return {
           userId: u.id,
           employeeId: u.employeeId,
