@@ -1612,6 +1612,99 @@ function createAttendanceRouter(prisma) {
 
   // GET /api/attendance/admin/summary-report
   // Generates per-employee aggregated summary for date range (as in user requirement)
+  // GET /api/attendance/admin/punctuality?month=YYYY-MM
+  // Read-only month ranking: on-time days, late days and average arrival per employee.
+  router.get("/admin/punctuality", requireManagerOrDeptHead(prisma), async (req, res, next) => {
+    try {
+      const organizationId = req.user.organizationId;
+      const bdToday = todayBdStr();
+      const month = /^\d{4}-\d{2}$/.test(String(req.query.month || "")) ? String(req.query.month) : bdToday.slice(0, 7);
+      const [y, m] = month.split("-").map(Number);
+      const startUtc = new Date(Date.UTC(y, m - 1, 1));
+      const endUtc = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
+
+      let eligibleCodes = ["ACTIVE", "ON_PROBATION", "INTERN"];
+      try {
+        const cfg = await prisma.$queryRawUnsafe(
+          'SELECT code, count_in_attendance as "countInAttendance" FROM hrms.employment_status_configs WHERE organization_id = $1::uuid',
+          organizationId
+        );
+        const eligible = Array.isArray(cfg) ? cfg.filter((s) => s.countInAttendance).map((s) => s.code) : [];
+        if (eligible.length > 0) eligibleCodes = eligible;
+      } catch (e) {
+        // keep defaults
+      }
+
+      const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { ownerEmail: true } });
+      const ownerEmail = (org?.ownerEmail || "").toLowerCase();
+
+      const users = await prisma.user.findMany({
+        where: {
+          organizationId,
+          isDeleted: false,
+          attendanceExempt: false,
+          role: { not: "OWNER" },
+          status: { in: eligibleCodes },
+          ...(ownerEmail ? { email: { not: ownerEmail } } : {}),
+          ...(req.deptScope?.deptIds ? { departmentId: { in: req.deptScope.deptIds } } : {}),
+        },
+        select: {
+          id: true,
+          employeeId: true,
+          fullName: true,
+          avatarUrl: true,
+          department: { select: { name: true } },
+          designation: { select: { name: true } },
+        },
+      });
+
+      const atts = users.length
+        ? await prisma.attendance.findMany({
+            where: { organizationId, userId: { in: users.map((u) => u.id) }, date: { gte: startUtc, lte: endUtc } },
+            select: { userId: true, checkInTime: true, status: true, punchInAddress: true },
+          })
+        : [];
+
+      const byUser = new Map();
+      for (const a of atts) {
+        if (a.punchInAddress && a.punchInAddress.includes("[OVERRIDE:")) continue; // manual overrides are not punctuality data
+        if (!byUser.has(a.userId)) byUser.set(a.userId, []);
+        byUser.get(a.userId).push(a);
+      }
+
+      const rows = users.map((u) => {
+        const list = byUser.get(u.id) || [];
+        // Late follows the status the system stored at punch time (covers roster / daily shifts)
+        const late = list.filter((a) => a.status === "LATE").length;
+        const present = list.length;
+        const onTime = present - late;
+        const avgMins = present > 0
+          ? Math.round(list.reduce((sum, a) => { const t = new Date(a.checkInTime); return sum + ((t.getUTCHours() + 6) % 24) * 60 + t.getUTCMinutes(); }, 0) / present)
+          : null;
+        return {
+          userId: u.id,
+          employeeId: u.employeeId,
+          fullName: u.fullName,
+          avatarUrl: u.avatarUrl,
+          department: u.department?.name || "General",
+          designation: u.designation?.name || null,
+          presentDays: present,
+          onTimeDays: onTime,
+          lateDays: late,
+          onTimeRate: present > 0 ? Math.round((onTime / present) * 1000) / 10 : 0,
+          avgCheckIn: avgMins === null ? null : `${String(Math.floor(avgMins / 60)).padStart(2, "0")}:${String(avgMins % 60).padStart(2, "0")}`,
+        };
+      });
+
+      rows.sort((a, b) => b.onTimeDays - a.onTimeDays || a.lateDays - b.lateDays || b.presentDays - a.presentDays || a.fullName.localeCompare(b.fullName));
+      rows.forEach((r, i) => (r.rank = r.presentDays > 0 ? i + 1 : null));
+
+      return res.status(200).json({ month, rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.get("/admin/summary-report", requireManagerOrDeptHead(prisma), async (req, res, next) => {
     try {
       const orgCutoffMins = await getOrgCutoffMins(prisma, req.user.organizationId);
