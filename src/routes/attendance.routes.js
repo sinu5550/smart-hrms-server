@@ -1221,6 +1221,7 @@ function createAttendanceRouter(prisma) {
           email: true,
           avatarUrl: true,
           rosterOffDays: true,
+          joiningDate: true,
           department: { select: { id: true, name: true } },
           designation: { select: { id: true, name: true } },
           shift: { select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true } },
@@ -1343,6 +1344,8 @@ function createAttendanceRouter(prisma) {
       const effectiveOffDays = effectiveWeeklyOffDays(offDayCtx, user.id, endDate, user.rosterOffDays, orgWeekends);
 
       const nowBdStr = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka" }).format(new Date());
+      // Days before the joining date are not counted (no Absent before joining)
+      const joinStr = user.joiningDate ? new Date(user.joiningDate).toISOString().slice(0, 10) : null;
 
       const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
       const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -1396,6 +1399,15 @@ function createAttendanceRouter(prisma) {
 
         const [dy, dm, dd] = dateStr.split("-").map(Number);
         const dateFormatted = `${monthNames[dm - 1]} ${String(dd).padStart(2, "0")}`;
+
+        if (joinStr && dateStr < joinStr && !att) {
+          dailyHistory.push({
+            date: dateStr, dateFormatted, dayName, checkIn: "—", checkOut: "—", status: "Not Joined",
+            currentState: "NOT_CHECKED_IN", totalBreakMinutes: 0, breaks: [], workMinutes: 0,
+            workHoursFormatted: "—", overtimeMinutes: 0, holidayName: null, approvedDayOff: false, swapWorkDay: false,
+          });
+          continue;
+        }
 
         let status = "Absent";
         let checkIn = "—";
