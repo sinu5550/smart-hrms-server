@@ -174,6 +174,29 @@ async function ensureAdditiveTables(prisma) {
   return added;
 }
 
+// New enum values (added only when missing; existing values and rows are untouched)
+const ADDITIVE_ENUM_VALUES = [
+  // Break options: Dinner break
+  { type: "BreakType", value: "DINNER" },
+];
+
+async function ensureAdditiveEnumValues(prisma) {
+  const added = [];
+  for (const e of ADDITIVE_ENUM_VALUES) {
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT 1 FROM pg_type t JOIN pg_enum v ON v.enumtypid = t.oid JOIN pg_namespace n ON n.oid = t.typnamespace
+       WHERE n.nspname = $1 AND t.typname = $2 AND v.enumlabel = $3`,
+      SCHEMA,
+      e.type,
+      e.value
+    );
+    if (rows.length > 0) continue;
+    await prisma.$executeRawUnsafe(`ALTER TYPE "${SCHEMA}"."${e.type}" ADD VALUE IF NOT EXISTS '${e.value}'`);
+    added.push(`${e.type}.${e.value}`);
+  }
+  return added;
+}
+
 async function ensureAdditiveSchema(prisma) {
   const rows = await prisma.$queryRawUnsafe(
     `SELECT table_name, column_name FROM information_schema.columns
@@ -192,7 +215,8 @@ async function ensureAdditiveSchema(prisma) {
     added.push(`${c.table}.${c.column}`);
   }
   added.push(...(await ensureAdditiveTables(prisma)));
+  added.push(...(await ensureAdditiveEnumValues(prisma)));
   return added;
 }
 
-module.exports = { ensureAdditiveSchema, ADDITIVE_COLUMNS, ADDITIVE_TABLES };
+module.exports = { ensureAdditiveSchema, ADDITIVE_COLUMNS, ADDITIVE_TABLES, ADDITIVE_ENUM_VALUES };

@@ -63,6 +63,7 @@ enum AttendanceSessionState {
 
 enum BreakType {
   LUNCH
+  DINNER
   PRAYER
   TEA_COFFEE
   SMOKE
