@@ -1024,3 +1024,22 @@ model SalaryHistory {
   @@index([userId, effectiveFrom])
   @@map("salary_history")
 }
+
+// Which shift an employee worked from a given date (additive table, created by schema-guard)
+model EmployeeShiftHistory {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String?  @map("organization_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  shiftId        String?  @map("shift_id") @db.Uuid // null = organization default shift
+  effectiveFrom  DateTime @map("effective_from") @db.Date
+  source         String   @default("ADMIN_EDIT") @db.VarChar(30) // BASELINE, ADMIN_EDIT, DEPT_ASSIGN, ROSTER_REQUEST, MANUAL
+  sourceRef      String?  @map("source_ref") @db.VarChar(64)
+  note           String?  @db.Text
+  createdById    String?  @map("created_by_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([userId, effectiveFrom])
+  @@index([organizationId])
+  @@map("employee_shift_history")
+}

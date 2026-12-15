@@ -1,4 +1,5 @@
 const express = require("express");
+const { recordShiftChange } = require("../shift-history");
 const { authenticateToken, requireRoles } = require("../middleware");
 const { publishOnChange } = require("../realtime");
 const { loadOffDayContext, isOffDayOn, todayBdStr, dateOnlyUtc, toDateStr } = require("../offday-utils");
@@ -640,6 +641,18 @@ function createDepartmentsRouter(prisma) {
         },
       });
 
+      // Keep the shift history (reports use the shift of each date)
+      if ((shiftId || null) !== (emp.shiftId || null)) {
+        await recordShiftChange(prisma, {
+          organizationId,
+          userId: employeeUserId,
+          oldShiftId: emp.shiftId,
+          newShiftId: shiftId || null,
+          source: "DEPT_ASSIGN",
+          createdById: callerUserId,
+        });
+      }
+
       return res.status(200).json({ success: true, employee: updated });
     } catch (err) {
       next(err);
@@ -847,11 +860,23 @@ function createDepartmentsRouter(prisma) {
 
       // If approved, automatically update the employee's shift in User table!
       if (newStatus === "APPROVED") {
+        const before = await prisma.user.findUnique({ where: { id: request.userId }, select: { shiftId: true } });
         await prisma.user.update({
           where: { id: request.userId },
           data: {
             shiftId: request.targetShiftId,
           },
+        });
+        // Shift history: the new shift applies from the requested effective date
+        await recordShiftChange(prisma, {
+          organizationId,
+          userId: request.userId,
+          oldShiftId: before?.shiftId,
+          newShiftId: request.targetShiftId,
+          effectiveFrom: request.effectiveDate,
+          source: "ROSTER_REQUEST",
+          sourceRef: request.id,
+          createdById: callerUserId,
         });
       }
 

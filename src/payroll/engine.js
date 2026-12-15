@@ -16,6 +16,7 @@
 
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
 const { loadOffDayContext, isOffDayOn } = require("../offday-utils");
+const { loadShiftHistory, shiftOn } = require("../shift-history");
 
 const DEFAULT_PAYROLL_SETTINGS = {
   lateExtraGraceMins: 15, // extra minutes on top of each shift's grace before a late counts for salary
@@ -86,6 +87,21 @@ async function payrollStatusCodes(prisma, organizationId) {
   return codes;
 }
 
+// Start / end / grace / OT threshold of a shift (payroll defaults: grace 0, OT threshold 30)
+function payrollShiftNums(shift) {
+  const n = { start: 9 * 60, end: 18 * 60, grace: 0, ot: 30 };
+  if (shift?.startTime && shift?.endTime) {
+    const [sh, sm] = shift.startTime.split(":").map(Number);
+    const [eh, em] = shift.endTime.split(":").map(Number);
+    n.start = sh * 60 + sm;
+    n.end = eh * 60 + em;
+    if (n.end < n.start) n.end += 24 * 60;
+    n.grace = shift.gracePeriodMinutes ?? 0; // 0 grace stays 0
+    n.ot = typeof shift.overtimeThresholdMins === "number" ? shift.overtimeThresholdMins : 30;
+  }
+  return n;
+}
+
 // Attendance facts per employee for the month (same day rules as the attendance reports)
 async function collectAttendance(prisma, organizationId, employees, year, month, settings) {
   const { daysInMonth, startStr, endStr, startUtc, endUtc } = monthBounds(year, month);
@@ -130,6 +146,9 @@ async function collectAttendance(prisma, organizationId, employees, year, month,
   const dates = [];
   for (let d = 1; d <= daysInMonth; d++) dates.push(`${startStr.slice(0, 8)}${String(d).padStart(2, "0")}`);
 
+  // Shift history: each date uses the shift that applied on that date
+  const shiftHist = await loadShiftHistory(prisma, organizationId, ids);
+
   const result = new Map();
   for (const emp of employees) {
     const shift = emp.shift || defaultShift;
@@ -171,6 +190,9 @@ async function collectAttendance(prisma, organizationId, employees, year, month,
     };
 
     for (const ds of dates) {
+      const dayShift = shiftOn(shiftHist, emp.id, ds, shift, defaultShift);
+      const dn = payrollShiftNums(dayShift);
+      const dayPayrollGrace = dn.grace + num(settings.lateExtraGraceMins, 15);
       const isOff = isOffDayOn(offCtx, emp.id, ds, emp.rosterOffDays, orgWeekends);
       const isHoliday = holidaySet.has(ds);
       if (!isOff && !isHoliday) facts.workingDaysInMonth++;
@@ -189,11 +211,11 @@ async function collectAttendance(prisma, organizationId, employees, year, month,
       const isFuture = ds > todayStr;
 
       // Overtime from any day with a checkout (cutoff-aware, same as reports)
-      if (att?.checkOutTime && shift?.endTime) {
+      if (att?.checkOutTime && dayShift?.endTime) {
         const out = new Date(att.checkOutTime);
         let outMins = ((out.getUTCHours() + 6) % 24) * 60 + out.getUTCMinutes();
-        outMins = adjustCheckoutMins(outMins, shiftEndMins, shiftStartMins, orgCutoffMins);
-        if (outMins > shiftEndMins + otThreshold) facts.overtimeMinutes += outMins - shiftEndMins;
+        outMins = adjustCheckoutMins(outMins, dn.end, dn.start, orgCutoffMins);
+        if (outMins > dn.end + dn.ot) facts.overtimeMinutes += outMins - dn.end;
       } else if (att?.overtimeMinutes) {
         facts.overtimeMinutes += att.overtimeMinutes;
       }
@@ -216,9 +238,9 @@ async function collectAttendance(prisma, organizationId, employees, year, month,
         if (!emp.attendanceExempt && att.checkInTime) {
           const inn = new Date(att.checkInTime);
           const inMins = ((inn.getUTCHours() + 6) % 24) * 60 + inn.getUTCMinutes();
-          const delay = inMins - shiftStartMins;
-          if (delay > grace) facts.lateDays++;
-          if (delay > facts.payrollGraceMins) facts.payrollLateDays++;
+          const delay = inMins - dn.start;
+          if (delay > dn.grace) facts.lateDays++;
+          if (delay > dayPayrollGrace) facts.payrollLateDays++;
         }
         continue;
       }

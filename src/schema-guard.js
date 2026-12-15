@@ -48,6 +48,41 @@ const ADDITIVE_COLUMNS = [
 // New tables (created only when missing; never altered or dropped)
 const ADDITIVE_TABLES = [
   {
+    // Employee shift history: which shift applied from which date (reports use the shift of each day)
+    table: "employee_shift_history",
+    ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."employee_shift_history" (
+      "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      "organization_id" UUID,
+      "user_id" UUID NOT NULL,
+      "shift_id" UUID,
+      "effective_from" DATE NOT NULL,
+      "source" VARCHAR(30) NOT NULL DEFAULT 'ADMIN_EDIT',
+      "source_ref" VARCHAR(64),
+      "note" TEXT,
+      "created_by_id" UUID,
+      "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+    indexes: [
+      `CREATE UNIQUE INDEX IF NOT EXISTS "employee_shift_history_user_id_effective_from_key" ON "${SCHEMA}"."employee_shift_history" ("user_id", "effective_from")`,
+      `CREATE INDEX IF NOT EXISTS "employee_shift_history_organization_id_idx" ON "${SCHEMA}"."employee_shift_history" ("organization_id")`,
+    ],
+    // Runs once, right after the table is created. Only INSERTs into the new table (reads users / roster requests).
+    seed: [
+      // 1) Starting point for every employee: the shift they have today
+      `INSERT INTO "${SCHEMA}"."employee_shift_history" ("organization_id", "user_id", "shift_id", "effective_from", "source", "note")
+       SELECT u."organization_id", u."id", u."shift_id", DATE '2000-01-01', 'BASELINE', 'Shift at the time history tracking started'
+       FROM "${SCHEMA}"."users" u
+       ON CONFLICT ("user_id", "effective_from") DO NOTHING`,
+      // 2) Approved roster shift changes already in the database
+      `INSERT INTO "${SCHEMA}"."employee_shift_history" ("organization_id", "user_id", "shift_id", "effective_from", "source", "source_ref", "created_by_id", "note")
+       SELECT r."organization_id", r."user_id", r."target_shift_id", r."effective_date", 'ROSTER_REQUEST', r."id"::text, r."actioned_by_id", 'Approved roster shift request'
+       FROM "${SCHEMA}"."roster_shift_requests" r
+       WHERE r."status" = 'APPROVED'
+       ON CONFLICT ("user_id", "effective_from") DO NOTHING`,
+    ],
+  },
+  {
     // One payroll run per organization per month (DRAFT -> APPROVED -> DISBURSED)
     table: "payroll_runs",
     ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."payroll_runs" (
@@ -167,11 +202,14 @@ async function ensureAdditiveTables(prisma) {
   const existing = new Set(rows.map((r) => r.table_name));
   const added = [];
   for (const t of ADDITIVE_TABLES) {
-    if (!existing.has(t.table)) {
+    const created = !existing.has(t.table);
+    if (created) {
       await prisma.$executeRawUnsafe(t.ddl);
       added.push(t.table);
     }
     for (const idx of t.indexes || []) await prisma.$executeRawUnsafe(idx);
+    // One-time seed (only INSERTs into the table that was just created)
+    if (created) for (const sql of t.seed || []) await prisma.$executeRawUnsafe(sql);
   }
   return added;
 }

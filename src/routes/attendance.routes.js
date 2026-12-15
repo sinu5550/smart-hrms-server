@@ -11,6 +11,7 @@ const {
 } = require("../middleware");
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
 const { loadOffDayContext, isOffDayOn, effectiveWeeklyOffDays, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
+const { loadShiftHistory, shiftOn, shiftParams } = require("../shift-history");
 
 function createAttendanceRouter(prisma) {
   const router = express.Router();
@@ -1122,12 +1123,15 @@ function createAttendanceRouter(prisma) {
       }) || await prisma.officeSetting.findFirst({ where: { organizationId: req.user.organizationId } });
 
       // Dynamically recompute status and delay based on employee's current active shift
+      // Shift history: each record is checked against the shift that applied on its date
+      const shiftHist = await loadShiftHistory(prisma, req.user.organizationId, records.map((r) => r.userId));
+
       const evaluatedRecords = records.map((rec) => {
         if (rec.user?.attendanceExempt || rec.user?.role === "OWNER") {
           return { ...rec, status: "PRESENT", delayMinutes: 0 };
         }
 
-        const shift = rec.user?.shift || defaultOrgShift;
+        const shift = shiftOn(shiftHist, rec.userId, new Date(rec.date).toISOString().slice(0, 10), rec.user?.shift, defaultOrgShift);
         if (!shift?.startTime) {
           return rec;
         }
@@ -1358,7 +1362,7 @@ function createAttendanceRouter(prisma) {
       let shiftDutyMins = 8 * 60; // 8 hours default (480 mins)
       let shiftStartMins = 9 * 60;
       let shiftGrace = 30;
-      const extremeDelayMins = empShift?.extremeDelayMinutes ?? 60;
+      let extremeDelayMins = empShift?.extremeDelayMinutes ?? 60;
       let extremeDelayCount = 0;
 
       if (empShift?.startTime && empShift?.endTime) {
@@ -1382,9 +1386,14 @@ function createAttendanceRouter(prisma) {
       let totalOvertimeMinutes = 0;
 
       const dailyHistory = [];
+      // Shift history: each date is checked against the shift that applied on that date
+      const shiftHist = await loadShiftHistory(prisma, organizationId, [user.id]);
+      let expectedDutyAcc = 0;
 
       for (let d = new Date(Date.UTC(sY, sM - 1, sD)); d <= new Date(Date.UTC(eY, eM - 1, eD)); d.setUTCDate(d.getUTCDate() + 1)) {
         const dateStr = d.toISOString().split("T")[0];
+        const dayShift = shiftOn(shiftHist, user.id, dateStr, empShift, defaultShift);
+        ({ dutyMins: shiftDutyMins, startMins: shiftStartMins, grace: shiftGrace, extreme: extremeDelayMins } = shiftParams(dayShift));
         const dayName = dayNames[d.getUTCDay()];
         const isHoliday = holidayDateStrs.has(dateStr);
         const isWeekend = isOffDayOn(offDayCtx, user.id, dateStr, user.rosterOffDays, orgWeekends);
@@ -1432,6 +1441,7 @@ function createAttendanceRouter(prisma) {
 
         if (!isOffDay && !isFuture) {
           officeDays++;
+          expectedDutyAcc += shiftDutyMins;
         }
 
         if (hasLeave) {
@@ -1463,10 +1473,10 @@ function createAttendanceRouter(prisma) {
 
           // Dynamically compute overtime against running shift!
           // Shift end + buffer threshold
-          if (att.checkOutTime && empShift?.endTime) {
-            const [endH, endM] = empShift.endTime.split(":").map(Number);
+          if (att.checkOutTime && dayShift?.endTime) {
+            const [endH, endM] = dayShift.endTime.split(":").map(Number);
             let sEndMins = endH * 60 + endM;
-            const threshold = typeof empShift.overtimeThresholdMins === "number" ? empShift.overtimeThresholdMins : 30;
+            const threshold = typeof dayShift.overtimeThresholdMins === "number" ? dayShift.overtimeThresholdMins : 30;
             if (sEndMins < shiftStartMins) sEndMins += 24 * 60;
 
             const cOut = new Date(att.checkOutTime);
@@ -1556,6 +1566,7 @@ function createAttendanceRouter(prisma) {
           approvedDayOff: isApprovedDayOff,
           swapWorkDay: isSwapWorkDay,
           extremeDelay,
+          shiftName: dayShift?.shiftName || null,
         });
       }
 
@@ -1567,8 +1578,8 @@ function createAttendanceRouter(prisma) {
       const totalHoursFormatted = totalHours > 0 ? (totalRemMins > 0 ? `${totalHours}h ${totalRemMins}m` : `${totalHours}h`) : `${totalWorkMinutes}m`;
 
       // Calculate Extra / Less Duty Balance for individual report (Option 1: Total Actual Work - Expected Duty)
-      // Expected duty = officeDays * shiftDutyMins
-      const expectedDutyMinutes = officeDays * shiftDutyMins;
+      // Expected duty = sum of each office day's shift duration (shift of that date)
+      const expectedDutyMinutes = expectedDutyAcc;
       const balanceMinutes = totalWorkMinutes - expectedDutyMinutes;
       const isNegative = balanceMinutes < 0;
       const absBal = Math.abs(Math.round(balanceMinutes));
@@ -1724,6 +1735,9 @@ function createAttendanceRouter(prisma) {
         byUser.get(a.userId).push(a);
       }
 
+      // Shift history: each day is checked against the shift that applied on that date
+      const shiftHist = await loadShiftHistory(prisma, organizationId, users.map((u) => u.id));
+
       const rows = users.map((u) => {
         const shift = u.shift || defaultShift;
         let startMins = 9 * 60;
@@ -1746,6 +1760,7 @@ function createAttendanceRouter(prisma) {
           if (holidaySet.has(dateStr)) continue;
           if (a.lateReasonStatus === "REJECTED") continue; // counted as absent in reports
 
+          ({ startMins, grace } = shiftParams(shiftOn(shiftHist, u.id, dateStr, shift, defaultShift)));
           const t = new Date(a.checkInTime);
           const mins = ((t.getUTCHours() + 6) % 24) * 60 + t.getUTCMinutes();
           inSum += mins;
@@ -1955,6 +1970,9 @@ function createAttendanceRouter(prisma) {
       // Date-wise off-day context for all employees in the report
       const offDayCtx = await loadOffDayContext(prisma, employees.map((e) => e.id), startDate, endDate);
 
+      // Shift history: each date is checked against the shift that applied on that date
+      const shiftHist = await loadShiftHistory(prisma, organizationId, employees.map((e) => e.id));
+
       // 5. Aggregate summary per employee
       const summaryRows = employees.map((emp, index) => {
         const isRosterEmp = hasRoster && emp.departmentId && rosterDeptIds.includes(emp.departmentId);
@@ -1970,7 +1988,8 @@ function createAttendanceRouter(prisma) {
         let shiftDutyMins = 8 * 60; // 8 hours default (480 mins)
         let shiftStartMins = 9 * 60;
         let shiftGrace = 30;
-        const extremeDelayMins = empShift?.extremeDelayMinutes ?? 60;
+        let extremeDelayMins = empShift?.extremeDelayMinutes ?? 60;
+        let expectedDutyAcc = 0;
 
         if (empShift?.startTime && empShift?.endTime) {
           const [sh, sm] = empShift.startTime.split(":").map(Number);
@@ -1996,6 +2015,8 @@ function createAttendanceRouter(prisma) {
 
         // Check each calendar day
         for (const cal of calendarDates) {
+          const dayShift = shiftOn(shiftHist, emp.id, cal.dateStr, empShift, defaultShift);
+          ({ dutyMins: shiftDutyMins, startMins: shiftStartMins, grace: shiftGrace, extreme: extremeDelayMins } = shiftParams(dayShift));
           const isHoliday = holidayDateStrs.has(cal.dateStr);
           const isWeekend = isOffDayOn(offDayCtx, emp.id, cal.dateStr, emp.rosterOffDays, orgWeekends);
 
@@ -2015,6 +2036,7 @@ function createAttendanceRouter(prisma) {
 
           if (!isOffDay) {
             officeDays++;
+            expectedDutyAcc += shiftDutyMins;
           }
 
           const attRecord = userAtts.get(cal.dateStr);
@@ -2028,10 +2050,10 @@ function createAttendanceRouter(prisma) {
 
             // Dynamically compute Overtime based on running shift!
             let otMins = 0;
-            if (attRecord.checkOutTime && empShift?.endTime) {
-              const [endH, endM] = empShift.endTime.split(":").map(Number);
+            if (attRecord.checkOutTime && dayShift?.endTime) {
+              const [endH, endM] = dayShift.endTime.split(":").map(Number);
               let sEndMins = endH * 60 + endM;
-              const threshold = typeof empShift.overtimeThresholdMins === "number" ? empShift.overtimeThresholdMins : 30;
+              const threshold = typeof dayShift.overtimeThresholdMins === "number" ? dayShift.overtimeThresholdMins : 30;
               if (sEndMins < shiftStartMins) sEndMins += 24 * 60;
 
               const cOut = new Date(attRecord.checkOutTime);
@@ -2085,8 +2107,8 @@ function createAttendanceRouter(prisma) {
           }
         }
 
-        // Expected duty minutes = officeDays * shiftDutyMins
-        expectedDutyMinutes = officeDays * shiftDutyMins;
+        // Expected duty minutes = sum of each office day's shift duration (shift of that date)
+        expectedDutyMinutes = expectedDutyAcc;
 
         // Extra / Less Duty Balance in minutes = actualDutyMinutes - expectedDutyMinutes (Option 1)
         const balanceMinutes = actualDutyMinutes - expectedDutyMinutes;

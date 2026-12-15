@@ -7,6 +7,7 @@ const { authenticateToken, requireRoles, requireManagerOrDeptHead } = require(".
 const { publishOnChange } = require("../realtime");
 const { sendDeviceCommandViaTunnel } = require("../device-tunnel");
 const { loadOffDayContext, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
+const { recordShiftChange, BASELINE_DATE } = require("../shift-history");
 
 // Helper to push/update employee on all active Hikvision biometric terminals
 async function syncEmployeeToHikvisionDevices(prisma, organizationId, employee) {
@@ -1291,6 +1292,18 @@ function createEmployeesRouter(prisma) {
         },
       });
 
+      // Keep the shift history (reports use the shift of each date)
+      if (dto.shiftId !== undefined && (dto.shiftId || null) !== (user.shiftId || null)) {
+        await recordShiftChange(prisma, {
+          organizationId,
+          userId: id,
+          oldShiftId: user.shiftId,
+          newShiftId: updated.shiftId,
+          source: "ADMIN_EDIT",
+          createdById: req.user.userId,
+        });
+      }
+
       // Auto-sync updated employee details to all active Hikvision devices
       syncEmployeeToHikvisionDevices(prisma, organizationId, updated).catch((err) =>
         console.warn("Auto-sync to Hikvision on update failed:", err.message)
@@ -1630,6 +1643,140 @@ function createEmployeesRouter(prisma) {
         deletedCount: result.count,
         message: `Successfully and permanently deleted ${result.count} employee(s) from database.`,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ---- Shift history (which shift applied from which date) ----
+  const historyShape = (r, shiftMap) => {
+    const s = r.shiftId ? shiftMap.get(r.shiftId) : null;
+    return {
+      id: r.id,
+      shiftId: r.shiftId,
+      shiftName: s?.shiftName || (r.shiftId ? "Deleted shift" : "Default shift"),
+      startTime: s?.startTime || null,
+      endTime: s?.endTime || null,
+      effectiveFrom: new Date(r.effectiveFrom).toISOString().slice(0, 10),
+      source: r.source,
+      note: r.note,
+      createdAt: r.createdAt,
+    };
+  };
+
+  const loadEmployeeForHistory = async (req, res) => {
+    const emp = await prisma.user.findFirst({
+      where: { id: req.params.id, organizationId: req.user.organizationId },
+      select: { id: true, shiftId: true, shift: { select: { id: true, shiftName: true, startTime: true, endTime: true } } },
+    });
+    if (!emp) res.status(404).json({ message: "Employee not found." });
+    return emp;
+  };
+
+  const validShiftId = async (organizationId, shiftId) => {
+    if (!shiftId) return true; // null = organization default
+    return Boolean(await prisma.officeSetting.findFirst({ where: { id: shiftId, organizationId }, select: { id: true } }));
+  };
+
+  // GET /api/employees/:id/shift-history
+  router.get("/:id/shift-history", requireRoles("HR", "ADMIN"), async (req, res, next) => {
+    try {
+      const emp = await loadEmployeeForHistory(req, res);
+      if (!emp) return;
+      const [rows, shifts] = await Promise.all([
+        prisma.employeeShiftHistory.findMany({ where: { userId: emp.id }, orderBy: { effectiveFrom: "desc" } }),
+        prisma.officeSetting.findMany({ where: { organizationId: req.user.organizationId } }),
+      ]);
+      const shiftMap = new Map(shifts.map((s) => [s.id, s]));
+      return res.status(200).json({ currentShift: emp.shift || null, history: rows.map((r) => historyShape(r, shiftMap)) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/employees/:id/shift-history  { shiftId, effectiveFrom, note }
+  // Adds (or replaces, for the same date) a history entry. Does not change the employee's current shift.
+  router.post("/:id/shift-history", requireRoles("HR", "ADMIN"), async (req, res, next) => {
+    try {
+      const emp = await loadEmployeeForHistory(req, res);
+      if (!emp) return;
+      const { shiftId, effectiveFrom, note } = req.body || {};
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(effectiveFrom || ""))) {
+        return res.status(400).json({ message: "A valid effective date (YYYY-MM-DD) is required." });
+      }
+      if (!(await validShiftId(req.user.organizationId, shiftId))) {
+        return res.status(400).json({ message: "Selected shift not found." });
+      }
+      const count = await prisma.employeeShiftHistory.count({ where: { userId: emp.id } });
+      if (count === 0 && effectiveFrom > BASELINE_DATE) {
+        // Before the first entry the employee had their current shift
+        await prisma.employeeShiftHistory.create({
+          data: {
+            organizationId: req.user.organizationId,
+            userId: emp.id,
+            shiftId: emp.shiftId || null,
+            effectiveFrom: new Date(BASELINE_DATE),
+            source: "BASELINE",
+            note: "Shift at the time history tracking started",
+          },
+        });
+      }
+      const row = await prisma.employeeShiftHistory.upsert({
+        where: { userId_effectiveFrom: { userId: emp.id, effectiveFrom: new Date(effectiveFrom) } },
+        update: { shiftId: shiftId || null, source: "MANUAL", note: note || null, createdById: req.user.userId },
+        create: {
+          organizationId: req.user.organizationId,
+          userId: emp.id,
+          shiftId: shiftId || null,
+          effectiveFrom: new Date(effectiveFrom),
+          source: "MANUAL",
+          note: note || null,
+          createdById: req.user.userId,
+        },
+      });
+      return res.status(201).json({ success: true, id: row.id });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // PATCH /api/employees/:id/shift-history/:historyId  { shiftId, note }
+  router.patch("/:id/shift-history/:historyId", requireRoles("HR", "ADMIN"), async (req, res, next) => {
+    try {
+      const emp = await loadEmployeeForHistory(req, res);
+      if (!emp) return;
+      const row = await prisma.employeeShiftHistory.findFirst({ where: { id: req.params.historyId, userId: emp.id } });
+      if (!row) return res.status(404).json({ message: "History entry not found." });
+      const { shiftId, note } = req.body || {};
+      if (shiftId !== undefined && !(await validShiftId(req.user.organizationId, shiftId))) {
+        return res.status(400).json({ message: "Selected shift not found." });
+      }
+      await prisma.employeeShiftHistory.update({
+        where: { id: row.id },
+        data: {
+          ...(shiftId !== undefined ? { shiftId: shiftId || null } : {}),
+          ...(note !== undefined ? { note: note || null } : {}),
+          createdById: req.user.userId,
+        },
+      });
+      return res.status(200).json({ success: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // DELETE /api/employees/:id/shift-history/:historyId  (the starting entry cannot be deleted)
+  router.delete("/:id/shift-history/:historyId", requireRoles("HR", "ADMIN"), async (req, res, next) => {
+    try {
+      const emp = await loadEmployeeForHistory(req, res);
+      if (!emp) return;
+      const row = await prisma.employeeShiftHistory.findFirst({ where: { id: req.params.historyId, userId: emp.id } });
+      if (!row) return res.status(404).json({ message: "History entry not found." });
+      if (row.source === "BASELINE") {
+        return res.status(400).json({ message: "The starting entry cannot be deleted. Change its shift instead." });
+      }
+      await prisma.employeeShiftHistory.delete({ where: { id: row.id } });
+      return res.status(200).json({ success: true });
     } catch (err) {
       next(err);
     }
