@@ -515,6 +515,7 @@ model Holiday {
   totalDays      Int?          @default(1) @map("total_days")
   holidayType    String?       @default("PUBLIC") @map("holiday_type")
   description    String?       @db.Text
+  isRecurring    Boolean       @default(false) @map("is_recurring")
   createdAt      DateTime      @default(now()) @map("created_at")
   updatedAt      DateTime      @updatedAt @map("updated_at")
 

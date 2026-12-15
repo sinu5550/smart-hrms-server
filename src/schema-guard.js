@@ -8,6 +8,8 @@
 const SCHEMA = "hrms";
 
 const ADDITIVE_COLUMNS = [
+  // holidays.is_recurring: yearly holiday (same month/day every year from the year it was set)
+  { table: "holidays", column: "is_recurring", ddl: "BOOLEAN NOT NULL DEFAULT false" },
   // users.work_mode: OFFICE (default for everyone incl. existing employees) | REMOTE
   { table: "users", column: "work_mode", ddl: "VARCHAR(20) NOT NULL DEFAULT 'OFFICE'" },
   // leave_requests: specific non-contiguous dates (e.g. exam routine), handover & contact

@@ -9,6 +9,8 @@ function createCoreHrRouter(prisma) {
   // Everything else (and every write) stays Admin / HR / Owner only.
   router.use((req, res, next) => {
     if (req.method === "GET" && req.path === "/employment-statuses") return next();
+    // Holiday calendar is visible to every employee (read-only)
+    if (req.method === "GET" && req.path === "/holidays") return next();
     return requireRoles("ADMIN", "HR")(req, res, next);
   });
 
@@ -85,22 +87,44 @@ function createCoreHrRouter(prisma) {
     }
   });
 
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  function parseHolidayDto(dto, partial) {
+    const out = {};
+    if (!partial || dto.title !== undefined) {
+      const title = String(dto.title || "").trim();
+      if (!title) return { error: "Holiday title is required." };
+      out.title = title.slice(0, 150);
+    }
+    if (!partial || dto.fromDate !== undefined || dto.toDate !== undefined) {
+      const fromStr = String(dto.fromDate || "").slice(0, 10);
+      const toStr = String(dto.toDate || dto.fromDate || "").slice(0, 10);
+      if (!DATE_RE.test(fromStr) || !DATE_RE.test(toStr)) return { error: "Valid from/to dates are required." };
+      const from = new Date(`${fromStr}T00:00:00.000Z`);
+      const to = new Date(`${toStr}T00:00:00.000Z`);
+      if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return { error: "Invalid date." };
+      if (to < from) return { error: "End date cannot be before start date." };
+      const totalDays = Math.round((to.getTime() - from.getTime()) / 86400000) + 1;
+      if (totalDays > 366) return { error: "A holiday range cannot be longer than one year." };
+      out.fromDate = from;
+      out.toDate = to;
+      out.totalDays = totalDays;
+    }
+    if (dto.holidayType !== undefined) out.holidayType = String(dto.holidayType || "PUBLIC").slice(0, 30);
+    if (dto.description !== undefined) out.description = dto.description ? String(dto.description) : null;
+    if (dto.isRecurring !== undefined) out.isRecurring = Boolean(dto.isRecurring);
+    return { data: out };
+  }
+
   router.post("/holidays", async (req, res, next) => {
     try {
-      const dto = req.body || {};
-      const from = new Date(dto.fromDate);
-      const to = new Date(dto.toDate);
-      const totalDays = Math.max(1, Math.round((to.getTime() - from.getTime()) / (1000 * 60 * 60 * 24)) + 1);
-
+      const { data, error } = parseHolidayDto(req.body || {}, false);
+      if (error) return res.status(400).json({ message: error });
       const created = await prisma.holiday.create({
         data: {
+          holidayType: "PUBLIC",
+          isRecurring: false,
+          ...data,
           organizationId: req.user.organizationId,
-          title: dto.title,
-          fromDate: from,
-          toDate: to,
-          totalDays,
-          holidayType: dto.holidayType || "PUBLIC",
-          description: dto.description || null,
         },
       });
       return res.status(201).json(created);
@@ -109,9 +133,28 @@ function createCoreHrRouter(prisma) {
     }
   });
 
+  router.patch("/holidays/:id", async (req, res, next) => {
+    try {
+      const existing = await prisma.holiday.findFirst({
+        where: { id: req.params.id, organizationId: req.user.organizationId },
+      });
+      if (!existing) return res.status(404).json({ message: "Holiday not found." });
+      const { data, error } = parseHolidayDto(req.body || {}, true);
+      if (error) return res.status(400).json({ message: error });
+      const updated = await prisma.holiday.update({ where: { id: existing.id }, data });
+      return res.status(200).json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.delete("/holidays/:id", async (req, res, next) => {
     try {
-      const deleted = await prisma.holiday.delete({ where: { id: req.params.id } });
+      const existing = await prisma.holiday.findFirst({
+        where: { id: req.params.id, organizationId: req.user.organizationId },
+      });
+      if (!existing) return res.status(404).json({ message: "Holiday not found." });
+      const deleted = await prisma.holiday.delete({ where: { id: existing.id } });
       return res.status(200).json(deleted);
     } catch (err) {
       next(err);

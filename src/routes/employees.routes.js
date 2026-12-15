@@ -8,6 +8,7 @@ const { publishOnChange } = require("../realtime");
 const { sendDeviceCommandViaTunnel } = require("../device-tunnel");
 const { loadOffDayContext, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
 const { recordShiftChange, BASELINE_DATE } = require("../shift-history");
+const { loadHolidayMap } = require("../holidays");
 
 // Helper to push/update employee on all active Hikvision biometric terminals
 async function syncEmployeeToHikvisionDevices(prisma, organizationId, employee) {
@@ -567,16 +568,10 @@ function createEmployeesRouter(prisma) {
       // Check if today is a holiday
       let holidayTitle = null;
       try {
-        const holidaysToday = await prisma.holiday.findMany({
-          where: {
-            organizationId,
-            fromDate: { lte: todayEnd },
-            toDate: { gte: todayStart },
-          },
-          select: { title: true },
-        });
-        if (holidaysToday.length > 0) {
-          holidayTitle = holidaysToday[0].title;
+        const todayHolidayKey = todayBdStr();
+        const holidaysToday = await loadHolidayMap(prisma, organizationId, todayHolidayKey, todayHolidayKey);
+        if (holidaysToday.size > 0) {
+          holidayTitle = holidaysToday.get(todayHolidayKey) || null;
         }
       } catch (e) {
         // Ignore holiday check error if model isn't active

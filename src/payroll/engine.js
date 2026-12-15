@@ -17,6 +17,7 @@
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
 const { loadOffDayContext, isOffDayOn } = require("../offday-utils");
 const { loadShiftHistory, shiftOn } = require("../shift-history");
+const { loadHolidayMap } = require("../holidays");
 
 const DEFAULT_PAYROLL_SETTINGS = {
   lateExtraGraceMins: 15, // extra minutes on top of each shift's grace before a late counts for salary
@@ -122,20 +123,12 @@ async function collectAttendance(prisma, organizationId, employees, year, month,
       where: { organizationId, userId: { in: ids }, status: "APPROVED", startDate: { lte: endUtc }, endDate: { gte: startUtc } },
       select: { userId: true, startDate: true, endDate: true, leaveDates: true, leaveType: { select: { isPaid: true, name: true } } },
     }),
-    prisma.holiday.findMany({
-      where: { organizationId, fromDate: { lte: endUtc }, toDate: { gte: startUtc } },
-      select: { fromDate: true, toDate: true },
-    }),
+    loadHolidayMap(prisma, organizationId, startStr, endStr),
     loadOffDayContext(prisma, ids, startStr, endStr),
   ]);
 
   const orgWeekends = Array.isArray(org?.weekendDays) && org.weekendDays.length ? org.weekendDays : ["Friday"];
-  const holidaySet = new Set();
-  holidays.forEach((h) => {
-    for (let d = new Date(h.fromDate); d <= new Date(h.toDate); d.setUTCDate(d.getUTCDate() + 1)) {
-      holidaySet.add(d.toISOString().slice(0, 10));
-    }
-  });
+  const holidaySet = holidays;
 
   const attMap = new Map();
   attendances.forEach((a) => {

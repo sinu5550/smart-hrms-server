@@ -12,6 +12,7 @@ const {
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
 const { loadOffDayContext, isOffDayOn, effectiveWeeklyOffDays, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
 const { loadShiftHistory, shiftOn, shiftParams } = require("../shift-history");
+const { loadHolidayMap } = require("../holidays");
 
 function createAttendanceRouter(prisma) {
   const router = express.Router();
@@ -1347,24 +1348,13 @@ function createAttendanceRouter(prisma) {
         select: { startDate: true, endDate: true, reason: true, leaveDates: true },
       });
 
-      // Fetch official holidays in range
-      const holidays = await prisma.holiday.findMany({
-        where: {
-          organizationId,
-          fromDate: { lte: endUtc },
-          toDate: { gte: startUtc },
-        },
-        select: { fromDate: true, toDate: true, title: true },
-      });
-
-      const holidayDateStrs = new Map();
-      holidays.forEach((h) => {
-        const hStart = new Date(h.fromDate);
-        const hEnd = new Date(h.toDate);
-        for (let d = new Date(hStart); d <= hEnd; d.setUTCDate(d.getUTCDate() + 1)) {
-          holidayDateStrs.set(d.toISOString().split("T")[0], h.title);
-        }
-      });
+      // Official holidays in range (one-time + yearly)
+      const holidayDateStrs = await loadHolidayMap(
+        prisma,
+        organizationId,
+        startUtc.toISOString().slice(0, 10),
+        endUtc.toISOString().slice(0, 10)
+      );
 
       const normalizeDay = (d) => String(d || "").trim().toLowerCase();
       const isDayInList = (list, targetDay) => {
@@ -1752,20 +1742,12 @@ function createAttendanceRouter(prisma) {
               where: { organizationId, userId: { in: userIds }, status: "APPROVED", startDate: { lte: endUtc }, endDate: { gte: startUtc } },
               select: { userId: true, startDate: true, endDate: true, leaveDates: true },
             }),
-            prisma.holiday.findMany({
-              where: { organizationId, fromDate: { lte: endUtc }, toDate: { gte: startUtc } },
-              select: { fromDate: true, toDate: true },
-            }),
+            loadHolidayMap(prisma, organizationId, startStr, endStr),
             loadOffDayContext(prisma, userIds, startStr, endStr),
           ])
-        : [[], [], [], null];
+        : [[], [], new Map(), null];
 
-      const holidaySet = new Set();
-      for (const h of holidays) {
-        for (let d = new Date(h.fromDate); d <= new Date(h.toDate); d.setUTCDate(d.getUTCDate() + 1)) {
-          holidaySet.add(d.toISOString().slice(0, 10));
-        }
-      }
+      const holidaySet = holidays;
       const onLeave = (userId, dateStr) =>
         leaves.some((l) => {
           if (l.userId !== userId) return false;
@@ -1961,27 +1943,13 @@ function createAttendanceRouter(prisma) {
         },
       });
 
-      // 4.1 Fetch official holidays in range
-      const holidays = await prisma.holiday.findMany({
-        where: {
-          organizationId,
-          fromDate: { lte: endUtc },
-          toDate: { gte: startUtc },
-        },
-        select: {
-          fromDate: true,
-          toDate: true,
-          title: true,
-        },
-      });
-      const holidayDateStrs = new Set();
-      holidays.forEach((h) => {
-        const hStart = new Date(h.fromDate);
-        const hEnd = new Date(h.toDate);
-        for (let d = new Date(hStart); d <= hEnd; d.setUTCDate(d.getUTCDate() + 1)) {
-          holidayDateStrs.add(d.toISOString().split("T")[0]);
-        }
-      });
+      // 4.1 Official holidays in range (one-time + yearly)
+      const holidayDateStrs = await loadHolidayMap(
+        prisma,
+        organizationId,
+        startUtc.toISOString().slice(0, 10),
+        endUtc.toISOString().slice(0, 10)
+      );
 
       // Group attendances by userId -> date string (YYYY-MM-DD)
       const userAttMap = new Map();
