@@ -41,6 +41,8 @@ const ADDITIVE_COLUMNS = [
   { table: "payroll_slips", column: "total_earnings", ddl: "DECIMAL(12,2) NOT NULL DEFAULT 0" },
   { table: "payroll_slips", column: "total_deductions", ddl: "DECIMAL(12,2) NOT NULL DEFAULT 0" },
   { table: "payroll_slips", column: "loan_applied", ddl: "BOOLEAN NOT NULL DEFAULT FALSE" },
+  // Shifts: extreme delay threshold, counted from shift start (grace not added)
+  { table: "office_settings", column: "extreme_delay_minutes", ddl: "INTEGER NOT NULL DEFAULT 60" },
 ];
 
 // New tables (created only when missing; never altered or dropped)

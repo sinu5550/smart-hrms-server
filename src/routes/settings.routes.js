@@ -96,6 +96,7 @@ function createSettingsRouter(prisma) {
           ...dto,
           gracePeriodMinutes: dto.gracePeriodMinutes !== undefined ? Number(dto.gracePeriodMinutes) : 30,
           overtimeThresholdMins: dto.overtimeThresholdMins !== undefined ? Number(dto.overtimeThresholdMins) : 30,
+          extremeDelayMinutes: dto.extremeDelayMinutes !== undefined ? Math.max(1, Number(dto.extremeDelayMinutes) || 60) : 60,
           organizationId,
           isDefault: dto.isDefault ?? count === 0,
         },
@@ -146,6 +147,7 @@ function createSettingsRouter(prisma) {
       if (dto.overtimeThresholdMins !== undefined) updateData.overtimeThresholdMins = Number(dto.overtimeThresholdMins);
       if (dto.requireLateReason !== undefined) updateData.requireLateReason = Boolean(dto.requireLateReason);
       if (dto.lateReasonThresholdMins !== undefined) updateData.lateReasonThresholdMins = Number(dto.lateReasonThresholdMins);
+      if (dto.extremeDelayMinutes !== undefined) updateData.extremeDelayMinutes = Math.max(1, Number(dto.extremeDelayMinutes) || 60);
 
       let result;
       if (targetShift) {
@@ -188,6 +190,7 @@ function createSettingsRouter(prisma) {
       if (dto.overtimeThresholdMins !== undefined) updateData.overtimeThresholdMins = Number(dto.overtimeThresholdMins);
       if (dto.requireLateReason !== undefined) updateData.requireLateReason = Boolean(dto.requireLateReason);
       if (dto.lateReasonThresholdMins !== undefined) updateData.lateReasonThresholdMins = Number(dto.lateReasonThresholdMins);
+      if (dto.extremeDelayMinutes !== undefined) updateData.extremeDelayMinutes = Math.max(1, Number(dto.extremeDelayMinutes) || 60);
 
       const updated = await prisma.officeSetting.update({
         where: { id },

@@ -415,6 +415,7 @@ model OfficeSetting {
   gracePeriodMinutes    Int           @default(30) @map("grace_period_minutes") // Grace period in minutes, for example through 09:30.
   overtimeThresholdMins Int           @default(30) @map("overtime_threshold_mins") // Overtime buffer in minutes after shift end, default 30.
   requireLateReason     Boolean       @default(false) @map("require_late_reason") // Whether late arrival requires an explanation
+  extremeDelayMinutes   Int           @default(60) @map("extreme_delay_minutes") // Minutes after shift start (grace not added) that count as an extreme delay
   lateReasonThresholdMins Int         @default(30) @map("late_reason_threshold_mins") // Additional minutes after grace period when late reason becomes mandatory
   isDefault             Boolean       @default(true) @map("is_default")
   updatedAt          DateTime      @updatedAt @map("updated_at")

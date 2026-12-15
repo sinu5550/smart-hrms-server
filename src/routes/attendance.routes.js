@@ -217,7 +217,7 @@ function createAttendanceRouter(prisma) {
           rosterOffDays: true,
           shiftId: true,
           shift: {
-            select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true },
+            select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true, extremeDelayMinutes: true },
           },
           organization: {
             select: {
@@ -245,10 +245,10 @@ function createAttendanceRouter(prisma) {
       if (!shiftInfo && req.user.organizationId) {
         shiftInfo = await prisma.officeSetting.findFirst({
           where: { organizationId: req.user.organizationId, isDefault: true },
-          select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true },
+          select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true, extremeDelayMinutes: true },
         }) || await prisma.officeSetting.findFirst({
           where: { organizationId: req.user.organizationId },
-          select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true },
+          select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true, extremeDelayMinutes: true },
         });
       }
 
@@ -743,7 +743,7 @@ function createAttendanceRouter(prisma) {
                   shiftName: true,
                   startTime: true,
                   endTime: true,
-                  gracePeriodMinutes: true,
+                  gracePeriodMinutes: true, extremeDelayMinutes: true,
                   lateReasonThresholdMins: true,
                 },
               },
@@ -1102,7 +1102,7 @@ function createAttendanceRouter(prisma) {
                   shiftName: true,
                   startTime: true,
                   endTime: true,
-                  gracePeriodMinutes: true,
+                  gracePeriodMinutes: true, extremeDelayMinutes: true,
                 },
               },
               department: { select: { id: true, name: true } },
@@ -1142,10 +1142,12 @@ function createAttendanceRouter(prisma) {
 
         // If late reason was rejected by HR, status remains ABSENT
         if (rec.lateReasonStatus === "REJECTED") {
-          return { ...rec, status: "ABSENT", delayMinutes: Math.max(0, delay) };
+          return { ...rec, status: "ABSENT", delayMinutes: Math.max(0, delay), extremeDelay: false };
         }
 
         const dynamicStatus = delay > grace ? "LATE" : "PRESENT";
+        // Extreme delay: counted from shift start (grace not added), per-shift threshold (default 60 min)
+        const extremeDelay = delay > grace && delay >= (shift.extremeDelayMinutes ?? 60);
 
         // Dynamically calculate overtime based on running shift
         let dynamicOvertime = rec.overtimeMinutes || 0;
@@ -1170,6 +1172,7 @@ function createAttendanceRouter(prisma) {
           ...rec,
           status: dynamicStatus,
           delayMinutes: Math.max(0, delay),
+          extremeDelay,
           overtimeMinutes: dynamicOvertime,
         };
       });
@@ -1224,7 +1227,7 @@ function createAttendanceRouter(prisma) {
           joiningDate: true,
           department: { select: { id: true, name: true } },
           designation: { select: { id: true, name: true } },
-          shift: { select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true } },
+          shift: { select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true, extremeDelayMinutes: true } },
           branch: { select: { id: true, name: true } },
         },
       });
@@ -1355,6 +1358,8 @@ function createAttendanceRouter(prisma) {
       let shiftDutyMins = 8 * 60; // 8 hours default (480 mins)
       let shiftStartMins = 9 * 60;
       let shiftGrace = 30;
+      const extremeDelayMins = empShift?.extremeDelayMinutes ?? 60;
+      let extremeDelayCount = 0;
 
       if (empShift?.startTime && empShift?.endTime) {
         const [sh, sm] = empShift.startTime.split(":").map(Number);
@@ -1414,6 +1419,7 @@ function createAttendanceRouter(prisma) {
         let checkOut = "—";
         let workMins = 0;
         let otMins = 0;
+        let extremeDelay = false;
 
         // Check for manual admin override in punchInAddress
         const hasManualOverride = Boolean(att?.punchInAddress && att.punchInAddress.includes("[OVERRIDE:"));
@@ -1498,6 +1504,10 @@ function createAttendanceRouter(prisma) {
               const punchMins = ((punchIn.getUTCHours() + 6) % 24) * 60 + punchIn.getUTCMinutes();
               const delay = punchMins - shiftStartMins;
               if (delay > shiftGrace) {
+                if (delay >= extremeDelayMins) {
+                  extremeDelay = true;
+                  extremeDelayCount++;
+                }
                 status = "Late";
                 lateCount++;
               } else {
@@ -1545,6 +1555,7 @@ function createAttendanceRouter(prisma) {
           holidayName: holidayDateStrs.get(dateStr) || null,
           approvedDayOff: isApprovedDayOff,
           swapWorkDay: isSwapWorkDay,
+          extremeDelay,
         });
       }
 
@@ -1592,6 +1603,7 @@ function createAttendanceRouter(prisma) {
           presentDays: presentCount,
           absentDays: absentCount,
           lateDays: lateCount,
+          extremeDelayDays: extremeDelayCount,
           leaveDays: leaveCount,
           offDays: offDayCount,
           holidays: holidayCount,
@@ -1665,7 +1677,7 @@ function createAttendanceRouter(prisma) {
           rosterOffDays: true,
           department: { select: { name: true } },
           designation: { select: { name: true } },
-          shift: { select: { startTime: true, endTime: true, gracePeriodMinutes: true } },
+          shift: { select: { startTime: true, endTime: true, gracePeriodMinutes: true, extremeDelayMinutes: true } },
         },
       });
       const userIds = users.map((u) => u.id);
@@ -1826,7 +1838,7 @@ function createAttendanceRouter(prisma) {
           department: { select: { id: true, name: true } },
           designation: { select: { id: true, name: true } },
           shiftId: true,
-          shift: { select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true } },
+          shift: { select: { id: true, shiftName: true, startTime: true, endTime: true, gracePeriodMinutes: true, extremeDelayMinutes: true } },
           branch: { select: { id: true, name: true } },
           rosterOffDays: true,
         },
@@ -1958,6 +1970,7 @@ function createAttendanceRouter(prisma) {
         let shiftDutyMins = 8 * 60; // 8 hours default (480 mins)
         let shiftStartMins = 9 * 60;
         let shiftGrace = 30;
+        const extremeDelayMins = empShift?.extremeDelayMinutes ?? 60;
 
         if (empShift?.startTime && empShift?.endTime) {
           const [sh, sm] = empShift.startTime.split(":").map(Number);
@@ -2056,8 +2069,8 @@ function createAttendanceRouter(prisma) {
                   if (delay > shiftGrace) {
                     lateCount++;
                     totalDelayMinutes += delay;
-                    // If delay exceeds 60 minutes beyond grace period, catalog as Extreme Delay
-                    if (delay >= shiftGrace + 60) {
+                    // Extreme delay: counted from shift start (grace not added), per-shift threshold
+                    if (delay >= extremeDelayMins) {
                       extremeDelayCount++;
                     }
                   }
