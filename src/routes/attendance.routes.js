@@ -183,6 +183,45 @@ function createAttendanceRouter(prisma) {
   }
 
   // GET /api/attendance/today-status
+  // GET /api/attendance/my-shift-history
+  // Employee's own shift history (read only): which shift applied from which date
+  router.get("/my-shift-history", async (req, res, next) => {
+    try {
+      const userId = req.user.userId;
+      const organizationId = req.user.organizationId;
+      const me = await prisma.user.findFirst({
+        where: { id: userId, organizationId },
+        select: { shift: { select: { id: true, shiftName: true, startTime: true, endTime: true } } },
+      });
+      const defaultShift = await prisma.officeSetting.findFirst({ where: { organizationId, isDefault: true } });
+      let rows = [];
+      try {
+        rows = await prisma.employeeShiftHistory.findMany({ where: { userId }, orderBy: { effectiveFrom: "desc" } });
+      } catch {
+        rows = [];
+      }
+      const shifts = await prisma.officeSetting.findMany({ where: { organizationId } });
+      const map = new Map(shifts.map((s) => [s.id, s]));
+      const history = rows.map((r) => {
+        const s = (r.shiftId ? map.get(r.shiftId) : null) || defaultShift;
+        return {
+          effectiveFrom: new Date(r.effectiveFrom).toISOString().slice(0, 10),
+          isStart: r.source === "BASELINE",
+          shiftName: s?.shiftName || "Default shift",
+          startTime: s?.startTime || null,
+          endTime: s?.endTime || null,
+        };
+      });
+      const current = me?.shift || defaultShift;
+      return res.status(200).json({
+        currentShift: current ? { shiftName: current.shiftName, startTime: current.startTime, endTime: current.endTime } : null,
+        history,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get("/today-status", async (req, res, next) => {
     try {
       const today = await getOrganizationAttendanceDate(req.user.organizationId);
