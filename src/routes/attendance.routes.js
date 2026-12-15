@@ -967,6 +967,9 @@ function createAttendanceRouter(prisma) {
       if (existing) {
         const updateData = {
           updatedAt: new Date(),
+          // Marks the row as manually adjusted (highlighted in reports)
+          manualAdjustedAt: new Date(),
+          manualAdjustedById: req.user.userId,
         };
         if (parsedCheckIn) updateData.checkInTime = parsedCheckIn;
         if (parsedCheckOut) {
@@ -1016,6 +1019,8 @@ function createAttendanceRouter(prisma) {
             ipAddress: normalizedIp,
             punchInAddress: finalNote ? `Manual Adjustment: ${finalNote}` : "Manual HR Entry",
             punchInDeviceType: "MANUAL_ENTRY",
+            manualAdjustedAt: new Date(),
+            manualAdjustedById: req.user.userId,
           },
           include: {
             user: { select: { id: true, fullName: true, employeeId: true } },
@@ -1606,6 +1611,7 @@ function createAttendanceRouter(prisma) {
           swapWorkDay: isSwapWorkDay,
           extremeDelay,
           shiftName: dayShift?.shiftName || null,
+          manualAdjusted: Boolean(att?.manualAdjustedAt),
         });
       }
 

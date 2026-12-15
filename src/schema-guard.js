@@ -43,6 +43,18 @@ const ADDITIVE_COLUMNS = [
   { table: "payroll_slips", column: "loan_applied", ddl: "BOOLEAN NOT NULL DEFAULT FALSE" },
   // Shifts: extreme delay threshold, counted from shift start (grace not added)
   { table: "office_settings", column: "extreme_delay_minutes", ddl: "INTEGER NOT NULL DEFAULT 60" },
+  // Attendance: when an admin manually adjusted the record (rows adjusted from now on are highlighted).
+  // Older manual adjustments stay NULL on purpose (not highlighted).
+  {
+    table: "attendances",
+    column: "manual_adjusted_at",
+    ddl: "TIMESTAMP(3)",
+    // One time, when the column is added: mark manual adjustments made since 15 Dec 2026 11:56 (Dhaka) = 05:56 UTC
+    seed: `UPDATE "${SCHEMA}"."attendances" SET "manual_adjusted_at" = "updated_at"
+           WHERE "manual_adjusted_at" IS NULL AND "updated_at" >= TIMESTAMP '2026-12-15 05:56:00'
+             AND ("punch_in_address" LIKE 'Manual Adjustment:%' OR "punch_in_address" = 'Manual HR Entry' OR "punch_in_device_type" = 'MANUAL_ENTRY')`,
+  },
+  { table: "attendances", column: "manual_adjusted_by_id", ddl: "UUID" },
 ];
 
 // New tables (created only when missing; never altered or dropped)
@@ -253,6 +265,7 @@ async function ensureAdditiveSchema(prisma) {
       `ALTER TABLE "${SCHEMA}"."${c.table}" ADD COLUMN IF NOT EXISTS "${c.column}" ${c.ddl}`
     );
     added.push(`${c.table}.${c.column}`);
+    if (c.seed) await prisma.$executeRawUnsafe(c.seed);
   }
   added.push(...(await ensureAdditiveTables(prisma)));
   added.push(...(await ensureAdditiveEnumValues(prisma)));
