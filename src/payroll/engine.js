@@ -15,7 +15,7 @@
 // Admin can override absent / late-deduction / unpaid-leave days, OT hours and OT approval per payslip.
 
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
-const { loadOffDayContext, isOffDayOn } = require("../offday-utils");
+const { loadOffDayContext, isOffDayOn, orgWeekendList } = require("../offday-utils");
 const { loadShiftHistory, shiftOn } = require("../shift-history");
 const { loadHolidayMap } = require("../holidays");
 
@@ -127,7 +127,7 @@ async function collectAttendance(prisma, organizationId, employees, year, month,
     loadOffDayContext(prisma, ids, startStr, endStr),
   ]);
 
-  const orgWeekends = Array.isArray(org?.weekendDays) && org.weekendDays.length ? org.weekendDays : ["Friday"];
+  const orgWeekends = orgWeekendList(org?.weekendDays);
   const holidaySet = holidays;
 
   const attMap = new Map();

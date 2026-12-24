@@ -2,7 +2,7 @@ const express = require("express");
 const { recordShiftChange } = require("../shift-history");
 const { authenticateToken, requireRoles } = require("../middleware");
 const { publishOnChange } = require("../realtime");
-const { loadOffDayContext, isOffDayOn, todayBdStr, dateOnlyUtc, toDateStr } = require("../offday-utils");
+const { loadOffDayContext, isOffDayOn, todayBdStr, dateOnlyUtc, toDateStr, orgWeekendList } = require("../offday-utils");
 
 function createDepartmentsRouter(prisma) {
   const router = express.Router();
@@ -276,7 +276,7 @@ function createDepartmentsRouter(prisma) {
         if (workDate > maxDate) return res.status(400).json({ message: "Swap working date can be up to 90 days ahead." });
       }
 
-      const orgWeekends = Array.isArray(user.organization?.weekendDays) && user.organization.weekendDays.length > 0 ? user.organization.weekendDays : ["Friday"];
+      const orgWeekends = orgWeekendList(user.organization?.weekendDays);
       const rangeStart = workDate && workDate < offDate ? workDate : offDate;
       const rangeEnd = workDate && workDate > offDate ? workDate : offDate;
       const ctx = await loadOffDayContext(prisma, [user.id], rangeStart, rangeEnd);

@@ -126,8 +126,16 @@ function isOffDayOn(ctx, userId, dateStr, currentOffDays, orgWeekends) {
   return isDayInList(effectiveWeeklyOffDays(ctx, userId, dateStr, currentOffDays, orgWeekends), dayNameOf(dateStr));
 }
 
+// Organization weekly off-days. A saved list is used as-is, even an empty one
+// (company with no weekly off-day). Only a missing value falls back to Friday.
+function orgWeekendList(value) {
+  if (!Array.isArray(value)) return ["Friday"];
+  return value.filter((d) => DAY_NAMES.includes(d));
+}
+
 module.exports = {
   DAY_NAMES,
+  orgWeekendList,
   toDateStr,
   todayBdStr,
   dayNameOf,

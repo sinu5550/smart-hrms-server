@@ -8,6 +8,8 @@
 const SCHEMA = "hrms";
 
 const ADDITIVE_COLUMNS = [
+  // organizations.remote_location_required: remote (WFH) employees must share GPS location to check in
+  { table: "organizations", column: "remote_location_required", ddl: "BOOLEAN NOT NULL DEFAULT false" },
   // holidays.is_recurring: yearly holiday (same month/day every year from the year it was set)
   { table: "holidays", column: "is_recurring", ddl: "BOOLEAN NOT NULL DEFAULT false" },
   // users.work_mode: OFFICE (default for everyone incl. existing employees) | REMOTE

@@ -216,6 +216,7 @@ function createOrganizationsRouter(prisma) {
           hasRosterDuty: true,
           rosterDepartmentIds: true,
           dayCutoffHour: true,
+          remoteLocationRequired: true,
           status: true,
           createdAt: true,
           subscriptions: {
@@ -247,7 +248,10 @@ function createOrganizationsRouter(prisma) {
           ...(dto.logoUrl !== undefined ? { logoUrl: dto.logoUrl } : {}),
           ...(dto.employeePrefix ? { employeePrefix: dto.employeePrefix.trim().toUpperCase() } : {}),
           ...(dto.address !== undefined ? { address: dto.address ? dto.address.trim() : null } : {}),
-          ...(dto.weekendDays !== undefined ? { weekendDays: dto.weekendDays } : {}),
+          ...(Array.isArray(dto.weekendDays)
+            ? { weekendDays: dto.weekendDays.filter((d) => ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].includes(d)) }
+            : {}),
+          ...(dto.remoteLocationRequired !== undefined ? { remoteLocationRequired: Boolean(dto.remoteLocationRequired) } : {}),
           ...(dto.hasRosterDuty !== undefined ? { hasRosterDuty: Boolean(dto.hasRosterDuty) } : {}),
           ...(dto.rosterDepartmentIds !== undefined ? { rosterDepartmentIds: dto.rosterDepartmentIds } : {}),
           ...(dto.dayCutoffHour !== undefined ? { dayCutoffHour: Math.max(0, Math.min(23, Number(dto.dayCutoffHour))) } : {}),
@@ -263,6 +267,7 @@ function createOrganizationsRouter(prisma) {
           hasRosterDuty: true,
           rosterDepartmentIds: true,
           dayCutoffHour: true,
+          remoteLocationRequired: true,
         },
       });
 

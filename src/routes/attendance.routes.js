@@ -10,7 +10,7 @@ const {
   requireManagerOrDeptHead,
 } = require("../middleware");
 const { getOrgCutoffMins, adjustCheckoutMins } = require("../overtime-utils");
-const { loadOffDayContext, isOffDayOn, effectiveWeeklyOffDays, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
+const { loadOffDayContext, isOffDayOn, effectiveWeeklyOffDays, weeklyOffDaysOn, todayBdStr, orgWeekendList } = require("../offday-utils");
 const { loadShiftHistory, shiftOn, shiftParams } = require("../shift-history");
 const { loadHolidayMap } = require("../holidays");
 
@@ -265,10 +265,12 @@ function createAttendanceRouter(prisma) {
               ownerEmail: true,
               hasRosterDuty: true,
               rosterDepartmentIds: true,
+              remoteLocationRequired: true,
             },
           },
         },
       });
+      const remoteLocationRequired = Boolean(user?.workMode === "REMOTE" && user?.organization?.remoteLocationRequired);
       const isOwner = Boolean(
         user?.role === "OWNER" ||
         (user?.organization?.ownerEmail && req.user.email?.toLowerCase() === user.organization.ownerEmail.toLowerCase())
@@ -330,6 +332,7 @@ function createAttendanceRouter(prisma) {
           rosterDetails,
           activeOutwork: activeOutwork || null,
           isRemoteWorker: user?.workMode === "REMOTE",
+          remoteLocationRequired,
         });
       }
 
@@ -341,6 +344,7 @@ function createAttendanceRouter(prisma) {
         rosterDetails,
         activeOutwork: activeOutwork || null,
         isRemoteWorker: user?.workMode === "REMOTE",
+        remoteLocationRequired,
       });
     } catch (err) {
       next(err);
@@ -389,6 +393,28 @@ function createAttendanceRouter(prisma) {
           return res.status(403).json({
             message: "Invalid or expired office QR code signature. Ensure you are scanning your organization's designated QR code.",
           });
+        }
+
+        if (req.isRemoteWorker) {
+          const orgFlags = await prisma.organization.findUnique({
+            where: { id: req.user.organizationId },
+            select: { remoteLocationRequired: true },
+          });
+          if (orgFlags?.remoteLocationRequired) {
+            const lat = Number(dto.latitude);
+            const lng = Number(dto.longitude);
+            const valid =
+              dto.latitude !== null && dto.latitude !== undefined && dto.latitude !== "" &&
+              dto.longitude !== null && dto.longitude !== undefined && dto.longitude !== "" &&
+              Number.isFinite(lat) && Number.isFinite(lng) &&
+              Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && !(lat === 0 && lng === 0);
+            if (!valid) {
+              return res.status(400).json({
+                code: "LOCATION_REQUIRED",
+                message: "Location sharing is required for remote check-in. Please share your location and try again.",
+              });
+            }
+          }
         }
 
         const today = await getOrganizationAttendanceDate(req.user.organizationId);
@@ -1140,6 +1166,7 @@ function createAttendanceRouter(prisma) {
               avatarUrl: true,
               attendanceExempt: true,
               role: true,
+              workMode: true,
               shiftId: true,
               rosterOffDays: true,
               shift: {
@@ -1379,7 +1406,7 @@ function createAttendanceRouter(prisma) {
         }).format(d);
       };
 
-      const orgWeekends = Array.isArray(org?.weekendDays) && org.weekendDays.length > 0 ? org.weekendDays : ["Friday"];
+      const orgWeekends = orgWeekendList(org?.weekendDays);
       // Date-wise off-days (history + approved day-off requests); unchanged behaviour when none exist
       const offDayCtx = await loadOffDayContext(prisma, [user.id], startDate, endDate);
       const effectiveOffDays = effectiveWeeklyOffDays(offDayCtx, user.id, endDate, user.rosterOffDays, orgWeekends);
@@ -1703,7 +1730,7 @@ function createAttendanceRouter(prisma) {
         select: { ownerEmail: true, weekendDays: true },
       });
       const ownerEmail = (org?.ownerEmail || "").toLowerCase();
-      const orgWeekends = Array.isArray(org?.weekendDays) && org.weekendDays.length > 0 ? org.weekendDays : ["Friday"];
+      const orgWeekends = orgWeekendList(org?.weekendDays);
 
       const users = await prisma.user.findMany({
         where: {
@@ -1844,9 +1871,7 @@ function createAttendanceRouter(prisma) {
       });
 
       const ownerEmail = (org?.ownerEmail || "").toLowerCase();
-      const orgWeekendDays = Array.isArray(org?.weekendDays) && org.weekendDays.length > 0
-        ? org.weekendDays
-        : ["Friday"];
+      const orgWeekendDays = orgWeekendList(org?.weekendDays);
       const hasRoster = Boolean(org?.hasRosterDuty);
       const rosterDeptIds = Array.isArray(org?.rosterDepartmentIds) ? org.rosterDepartmentIds : [];
 
@@ -1989,9 +2014,7 @@ function createAttendanceRouter(prisma) {
       // 5. Aggregate summary per employee
       const summaryRows = employees.map((emp, index) => {
         const isRosterEmp = hasRoster && emp.departmentId && rosterDeptIds.includes(emp.departmentId);
-        const orgWeekends = Array.isArray(orgWeekendDays) && orgWeekendDays.length > 0
-          ? orgWeekendDays
-          : ["Friday"];
+        const orgWeekends = orgWeekendList(orgWeekendDays);
         // Off-days are resolved per date (history + approved day-off requests) via offDayCtx
 
         const userAtts = userAttMap.get(emp.id) || new Map();

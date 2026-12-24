@@ -6,7 +6,7 @@ const multer = require("multer");
 const { authenticateToken, requireRoles, requireManagerOrDeptHead } = require("../middleware");
 const { publishOnChange } = require("../realtime");
 const { sendDeviceCommandViaTunnel } = require("../device-tunnel");
-const { loadOffDayContext, weeklyOffDaysOn, todayBdStr } = require("../offday-utils");
+const { loadOffDayContext, weeklyOffDaysOn, todayBdStr, orgWeekendList } = require("../offday-utils");
 const { recordShiftChange, BASELINE_DATE } = require("../shift-history");
 const { loadHolidayMap } = require("../holidays");
 
@@ -556,9 +556,7 @@ function createEmployeesRouter(prisma) {
       const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
       const todayDayName = dayNames[now.getDay()];
 
-      const orgWeekendDays = Array.isArray(org?.weekendDays) && org.weekendDays.length > 0
-        ? org.weekendDays
-        : ["Friday"];
+      const orgWeekendDays = orgWeekendList(org?.weekendDays);
 
       const rosterDeptIds = Array.isArray(org?.rosterDepartmentIds)
         ? org.rosterDepartmentIds
