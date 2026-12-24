@@ -217,6 +217,7 @@ function createOrganizationsRouter(prisma) {
           rosterDepartmentIds: true,
           dayCutoffHour: true,
           remoteLocationRequired: true,
+          roundTheClock: true,
           status: true,
           createdAt: true,
           subscriptions: {
@@ -254,7 +255,13 @@ function createOrganizationsRouter(prisma) {
           ...(dto.remoteLocationRequired !== undefined ? { remoteLocationRequired: Boolean(dto.remoteLocationRequired) } : {}),
           ...(dto.hasRosterDuty !== undefined ? { hasRosterDuty: Boolean(dto.hasRosterDuty) } : {}),
           ...(dto.rosterDepartmentIds !== undefined ? { rosterDepartmentIds: dto.rosterDepartmentIds } : {}),
-          ...(dto.dayCutoffHour !== undefined ? { dayCutoffHour: Math.max(0, Math.min(23, Number(dto.dayCutoffHour))) } : {}),
+          ...(dto.roundTheClock !== undefined ? { roundTheClock: Boolean(dto.roundTheClock) } : {}),
+          // 24/7 companies have no cutoff: the attendance day is the calendar day (12:00 AM)
+          ...(dto.roundTheClock === true
+            ? { dayCutoffHour: 0 }
+            : dto.dayCutoffHour !== undefined
+            ? { dayCutoffHour: Math.max(0, Math.min(23, Number(dto.dayCutoffHour))) }
+            : {}),
         },
         select: {
           id: true,
@@ -268,6 +275,7 @@ function createOrganizationsRouter(prisma) {
           rosterDepartmentIds: true,
           dayCutoffHour: true,
           remoteLocationRequired: true,
+          roundTheClock: true,
         },
       });
 

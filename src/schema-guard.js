@@ -8,6 +8,8 @@
 const SCHEMA = "hrms";
 
 const ADDITIVE_COLUMNS = [
+  // organizations.round_the_clock: 24/7 duty company (no day cutoff, attendance day = calendar day)
+  { table: "organizations", column: "round_the_clock", ddl: "BOOLEAN NOT NULL DEFAULT false" },
   // organizations.remote_location_required: remote (WFH) employees must share GPS location to check in
   { table: "organizations", column: "remote_location_required", ddl: "BOOLEAN NOT NULL DEFAULT false" },
   // holidays.is_recurring: yearly holiday (same month/day every year from the year it was set)

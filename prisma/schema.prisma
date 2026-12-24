@@ -450,6 +450,7 @@ model Organization {
   rosterDepartmentIds   Json?                      @default("[]") @map("roster_department_ids")
   dayCutoffHour         Int?                       @default(6) @map("day_cutoff_hour") // New Attendance Day starts at e.g. 06:00 AM (0-23)
   remoteLocationRequired Boolean                   @default(false) @map("remote_location_required")
+  roundTheClock         Boolean                    @default(false) @map("round_the_clock") // 24/7 duty: attendance day = calendar day (no cutoff)
   payrollSettings       Json?                      @map("payroll_settings")
   createdAt             DateTime                   @default(now()) @map("created_at")
   updatedAt             DateTime                   @updatedAt @map("updated_at")
