@@ -744,6 +744,10 @@ function createDepartmentsRouter(prisma) {
       const organizationId = req.user.organizationId;
       const callerUserId = req.user.userId;
       const { targetShiftId, effectiveDate, reason } = req.body || {};
+      const requestType = req.body?.requestType === "EMERGENCY" ? "EMERGENCY" : "REGULAR";
+      if (requestType === "EMERGENCY" && !/^\d{4}-\d{2}-\d{2}$/.test(String(effectiveDate || ""))) {
+        return res.status(400).json({ message: "Please select the date for the emergency shift change." });
+      }
 
       if (!targetShiftId) {
         return res.status(400).json({ message: "Please select the target shift you wish to switch to." });
@@ -785,12 +789,23 @@ function createDepartmentsRouter(prisma) {
       }
       const effUtc = new Date(Date.UTC(effDate.getUTCFullYear(), effDate.getUTCMonth(), effDate.getUTCDate()));
 
+      if (requestType === "EMERGENCY") {
+        const existing = await prisma.rosterShiftRequest.findFirst({
+          where: { userId: callerUserId, requestType: "EMERGENCY", effectiveDate: effUtc, status: { in: ["PENDING", "APPROVED"] } },
+          select: { id: true },
+        });
+        if (existing) {
+          return res.status(400).json({ message: "You already have an emergency shift change request for this date." });
+        }
+      }
+
       const created = await prisma.rosterShiftRequest.create({
         data: {
           organizationId,
           userId: callerUserId,
           targetShiftId,
           effectiveDate: effUtc,
+          requestType,
           reason: (reason || "").trim() || "Shift change requested by employee",
           status: "PENDING",
         },
@@ -858,8 +873,12 @@ function createDepartmentsRouter(prisma) {
 
       const newStatus = action === "APPROVED" || action === "ACCEPT" ? "APPROVED" : "REJECTED";
 
+      const isEmergency = request.requestType === "EMERGENCY";
+
       // If approved, automatically update the employee's shift in User table!
-      if (newStatus === "APPROVED") {
+      // Emergency change: only that one date uses the new shift (resolved from the request itself),
+      // so the employee's regular shift and shift history stay untouched.
+      if (newStatus === "APPROVED" && !isEmergency) {
         const before = await prisma.user.findUnique({ where: { id: request.userId }, select: { shiftId: true } });
         await prisma.user.update({
           where: { id: request.userId },
@@ -905,7 +924,12 @@ function createDepartmentsRouter(prisma) {
 
       return res.status(200).json({
         success: true,
-        message: newStatus === "APPROVED" ? "Roster shift request approved and employee shift updated successfully." : "Roster shift request rejected.",
+        message:
+          newStatus !== "APPROVED"
+            ? "Roster shift request rejected."
+            : isEmergency
+            ? "Emergency shift change approved for that date only."
+            : "Roster shift request approved and employee shift updated successfully.",
         request: updated,
       });
     } catch (err) {

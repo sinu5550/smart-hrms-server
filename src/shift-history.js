@@ -16,7 +16,7 @@ const toDateStr = (d) => (typeof d === "string" ? d.slice(0, 10) : new Date(d).t
  * caller falls back to the employee's current shift (the previous behaviour).
  */
 async function loadShiftHistory(prisma, organizationId, userIds) {
-  const ctx = { rows: new Map(), shifts: new Map() };
+  const ctx = { rows: new Map(), shifts: new Map(), overrides: new Map() };
   const ids = Array.from(new Set((userIds || []).filter(Boolean)));
   if (!ids.length) return ctx;
   try {
@@ -36,11 +36,30 @@ async function loadShiftHistory(prisma, organizationId, userIds) {
   } catch (err) {
     console.warn("Shift history unavailable, using current shifts:", err.message);
   }
+  // Approved emergency shift changes: that employee works the requested shift on that one date only
+  try {
+    const emergencies = await prisma.rosterShiftRequest.findMany({
+      where: { userId: { in: ids }, status: "APPROVED", requestType: "EMERGENCY" },
+      select: { userId: true, targetShiftId: true, effectiveDate: true },
+    });
+    if (emergencies.length && !ctx.shifts.size) {
+      const shifts = await prisma.officeSetting.findMany({ where: { organizationId } });
+      shifts.forEach((s) => ctx.shifts.set(s.id, s));
+    }
+    emergencies.forEach((e) => {
+      if (!ctx.overrides.has(e.userId)) ctx.overrides.set(e.userId, new Map());
+      ctx.overrides.get(e.userId).set(toDateStr(e.effectiveDate), e.targetShiftId);
+    });
+  } catch (err) {
+    console.warn("Emergency shift overrides unavailable:", err.message);
+  }
   return ctx;
 }
 
 /** The shift that applied to an employee on dateStr (YYYY-MM-DD). */
 function shiftOn(ctx, userId, dateStr, currentShift, defaultShift) {
+  const overrideId = ctx?.overrides?.get(userId)?.get(dateStr);
+  if (overrideId && ctx.shifts.get(overrideId)) return ctx.shifts.get(overrideId);
   const list = ctx?.rows?.get(userId);
   if (list && list.length) {
     for (let i = list.length - 1; i >= 0; i--) {

@@ -656,6 +656,7 @@ model RosterShiftRequest {
   userId          String        @map("user_id") @db.Uuid
   targetShiftId   String        @map("target_shift_id") @db.Uuid
   effectiveDate   DateTime      @map("effective_date") @db.Date // usually next day
+  requestType     String        @default("REGULAR") @map("request_type") @db.VarChar(20) // REGULAR (permanent from date) | EMERGENCY (that one date only)
   reason          String?       @db.Text
   status          String        @default("PENDING") // PENDING, APPROVED, REJECTED
   actionedById    String?       @map("actioned_by_id") @db.Uuid
