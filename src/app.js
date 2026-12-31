@@ -19,6 +19,8 @@ const { createRealtimeRouter } = require("./realtime");
 const { createOutworkRouter } = require("./routes/outwork.routes");
 const { createLoansRouter } = require("./routes/loans.routes");
 const { createLeaveRouter } = require("./routes/leave.routes");
+const { createNotificationsRouter } = require("./routes/notifications.routes");
+const { startNotificationJobs } = require("./notifications");
 const { setupDeviceTunnelServer } = require("./device-tunnel");
 const { setupIsupServer } = require("./isup-gateway");
 
@@ -79,6 +81,42 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+// Client crash reports from the app's error page. Only written to the server log (no database).
+// Sent as text/plain (navigator.sendBeacon), so it needs no CORS preflight.
+const clientErrorHits = new Map();
+app.post("/client-errors", express.text({ type: "*/*", limit: "16kb" }), (req, res) => {
+  try {
+    const ip = String(req.headers["x-forwarded-for"] || req.ip || "").split(",")[0].trim();
+    const now = Date.now();
+    const hit = clientErrorHits.get(ip);
+    if (hit && now - hit.start < 10 * 60 * 1000) {
+      hit.count += 1;
+      if (hit.count > 30) return res.status(204).end();
+    } else {
+      clientErrorHits.set(ip, { start: now, count: 1 });
+      if (clientErrorHits.size > 5000) clientErrorHits.clear();
+    }
+    let body = req.body;
+    if (typeof body === "string") {
+      try { body = JSON.parse(body); } catch { body = { message: body }; }
+    }
+    const cut = (v, n) => (v == null ? undefined : String(v).slice(0, n));
+    console.warn("[client-error]", JSON.stringify({
+      at: new Date().toISOString(),
+      ip,
+      where: cut(body?.where, 40),
+      name: cut(body?.name, 120),
+      message: cut(body?.message, 1000),
+      digest: cut(body?.digest, 80),
+      url: cut(body?.url, 300),
+      user: cut(body?.user, 160),
+      ua: cut(req.headers["user-agent"], 300),
+      stack: cut(body?.stack, 3000),
+    }));
+  } catch {}
+  res.status(204).end();
+});
+
 // Additive schema guard: makes sure the new optional columns (users.work_mode,
 // leave_requests.leave_dates / handover_* / contact_during_leave) exist before
 // any API request uses them. It only ADDs missing columns; existing data is never touched.
@@ -113,6 +151,7 @@ apiRouter.use("/core-hr", createCoreHrRouter(prisma));
 apiRouter.use("/outwork", createOutworkRouter(prisma));
 apiRouter.use("/loans", createLoansRouter(prisma));
 apiRouter.use("/leave", createLeaveRouter(prisma));
+apiRouter.use("/notifications", createNotificationsRouter(prisma));
 
 app.use("/api", apiRouter);
 
@@ -132,5 +171,7 @@ if (require.main === module) {
     console.log(`Enterprise HRMS Backend (Node.js/Express) live on port ${port}`);
   });
   setupDeviceTunnelServer(server);
+  // Push notifications: late warnings checked every 15 minutes (reads attendance, writes only notification tables)
+  startNotificationJobs(prisma, schemaReady);
 }
 

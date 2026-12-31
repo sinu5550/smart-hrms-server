@@ -8,6 +8,8 @@
 const SCHEMA = "hrms";
 
 const ADDITIVE_COLUMNS = [
+  // organizations.notification_settings: push notification preferences (null = defaults)
+  { table: "organizations", column: "notification_settings", ddl: "JSONB" },
   // roster_shift_requests.request_type: REGULAR = permanent shift change, EMERGENCY = shift for that one date only
   { table: "roster_shift_requests", column: "request_type", ddl: "VARCHAR(20) NOT NULL DEFAULT 'REGULAR'" },
   // organizations.round_the_clock: 24/7 duty company (no day cutoff, attendance day = calendar day)
@@ -67,6 +69,53 @@ const ADDITIVE_COLUMNS = [
 
 // New tables (created only when missing; never altered or dropped)
 const ADDITIVE_TABLES = [
+  {
+    // Web push (VAPID) key pair, generated once on first start
+    table: "push_vapid_keys",
+    ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."push_vapid_keys" (
+      "id" INT PRIMARY KEY DEFAULT 1,
+      "public_key" TEXT NOT NULL,
+      "private_key" TEXT NOT NULL,
+      "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+  },
+  {
+    // Devices (installed app / browser) that accepted push notifications
+    table: "push_subscriptions",
+    ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."push_subscriptions" (
+      "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      "organization_id" UUID,
+      "user_id" UUID NOT NULL REFERENCES "${SCHEMA}"."users"("id") ON DELETE CASCADE,
+      "endpoint" TEXT NOT NULL,
+      "p256dh" TEXT NOT NULL,
+      "auth" TEXT NOT NULL,
+      "user_agent" TEXT,
+      "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+    indexes: [
+      `CREATE UNIQUE INDEX IF NOT EXISTS "push_subscriptions_endpoint_key" ON "${SCHEMA}"."push_subscriptions" ("endpoint")`,
+      `CREATE INDEX IF NOT EXISTS "push_subscriptions_user_id_idx" ON "${SCHEMA}"."push_subscriptions" ("user_id")`,
+    ],
+  },
+  {
+    // Notifications already sent (so the same warning is never sent twice)
+    table: "notification_log",
+    ddl: `CREATE TABLE IF NOT EXISTS "${SCHEMA}"."notification_log" (
+      "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      "organization_id" UUID,
+      "user_id" UUID NOT NULL,
+      "kind" VARCHAR(40) NOT NULL,
+      "ref_key" VARCHAR(120) NOT NULL,
+      "title" TEXT,
+      "body" TEXT,
+      "devices" INT NOT NULL DEFAULT 0,
+      "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`,
+    indexes: [
+      `CREATE UNIQUE INDEX IF NOT EXISTS "notification_log_user_kind_ref_key" ON "${SCHEMA}"."notification_log" ("user_id", "kind", "ref_key")`,
+    ],
+  },
   {
     // Employee shift history: which shift applied from which date (reports use the shift of each day)
     table: "employee_shift_history",
