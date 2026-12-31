@@ -161,7 +161,7 @@ async function sendOnce(prisma, { organizationId, userId, kind, refKey, payload 
     payload.title,
     payload.body
   );
-  if (!inserted) return 0;
+  if (!inserted) return null;
   try {
     publish(organizationId, "notifications", { users: [userId] });
   } catch {}
@@ -230,17 +230,21 @@ function lateWarningMessage(lang, basis, count, monthIdx) {
   };
 }
 
-function adminLateMessage(lang, basis, name, count, monthIdx) {
+function adminLateMessage(lang, basis, list, monthIdx) {
   const extreme = basis === "EXTREME";
+  const shown = list.slice(0, 6);
+  const more = list.length - shown.length;
   if (lang === "bn") {
+    const names = shown.map((x) => `${x.name} (${bnNum(x.count)} দিন)`).join(", ");
     return {
-      title: extreme ? "অতিরিক্ত দেরি: সতর্কবার্তা পাঠানো হয়েছে" : "দেরি: সতর্কবার্তা পাঠানো হয়েছে",
-      body: `${name} ${MONTHS_BN[monthIdx]} মাসে ${bnNum(count)} দিন ${extreme ? "অতিরিক্ত দেরিতে" : "দেরিতে"} এসেছেন।`,
+      title: `${extreme ? "অতিরিক্ত দেরির" : "দেরির"} সতর্কবার্তা পাঠানো হয়েছে: ${bnNum(list.length)} জন`,
+      body: `${MONTHS_BN[monthIdx]}: ${names}${more > 0 ? ` এবং আরও ${bnNum(more)} জন` : ""}`,
     };
   }
+  const names = shown.map((x) => `${x.name} (${x.count} days)`).join(", ");
   return {
-    title: extreme ? "Extreme delay warning sent" : "Late warning sent",
-    body: `${name} has been ${extreme ? "extremely late" : "late"} ${count} day${count === 1 ? "" : "s"} in ${MONTHS_EN[monthIdx]}.`,
+    title: `${extreme ? "Extreme delay" : "Late"} warning sent to ${list.length} employee${list.length === 1 ? "" : "s"}`,
+    body: `${MONTHS_EN[monthIdx]}: ${names}${more > 0 ? ` and ${more} more` : ""}`,
   };
 }
 
@@ -261,6 +265,21 @@ const basePayload = (msg, extra = {}) => ({
 });
 
 // ---------- Late warning job ----------
+
+// Employment statuses that count in attendance (same rule as the reports), e.g. ACTIVE, ON_PROBATION, INTERN
+async function attendanceStatuses(prisma, organizationId) {
+  let codes = ["ACTIVE", "ON_PROBATION", "INTERN"];
+  try {
+    const cfg = await prisma.$queryRawUnsafe(
+      `SELECT code, count_in_attendance AS "countInAttendance" FROM "${S}"."employment_status_configs" WHERE organization_id = $1::uuid`,
+      organizationId
+    );
+    const eligible = (cfg || []).filter((c) => c.countInAttendance).map((c) => c.code);
+    if (eligible.length) codes = eligible;
+  } catch {}
+  if (!codes.includes("ACTIVE")) codes.push("ACTIVE");
+  return codes;
+}
 
 const bdToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka" }).format(new Date());
 
@@ -310,10 +329,11 @@ async function runLateWarnings(prisma) {
     if (!settings.enabled || !settings.lateWarning.enabled) continue;
     try {
       const { threshold, basis, notifyAdmins } = settings.lateWarning;
+      const statuses = await attendanceStatuses(prisma, org.id);
 
       const admins = notifyAdmins
         ? await prisma.user.findMany({
-            where: { organizationId: org.id, role: { in: ["OWNER", "ADMIN", "HR"] }, status: "ACTIVE" },
+            where: { organizationId: org.id, role: { in: ["OWNER", "ADMIN", "HR"] }, status: { in: statuses } },
             select: { id: true },
           })
         : [];
@@ -321,7 +341,7 @@ async function runLateWarnings(prisma) {
       const employees = await prisma.user.findMany({
         where: {
           organizationId: org.id,
-          status: "ACTIVE",
+          status: { in: statuses },
           attendanceExempt: false,
           role: { not: "OWNER" },
         },
@@ -331,6 +351,7 @@ async function runLateWarnings(prisma) {
 
       const counts = await monthLateCounts(prisma, org.id, employees.map((e) => e.id), monthStr);
       const kind = basis === "EXTREME" ? "LATE_WARNING_EXTREME" : "LATE_WARNING";
+      const newlyWarned = [];
       for (const emp of employees) {
         const c = counts.get(emp.id);
         const n = c ? (basis === "EXTREME" ? c.extreme.size : c.late.size) : 0;
@@ -338,23 +359,27 @@ async function runLateWarnings(prisma) {
         // A new warning every time another "threshold" late days pile up this month: 3, 6, 9 ...
         const level = Math.floor(n / threshold) * threshold;
         // Saved in the employee's in-app notification list; also pushed to their devices (if any)
-        await sendOnce(prisma, {
+        const sent = await sendOnce(prisma, {
           organizationId: org.id,
           userId: emp.id,
           kind,
           refKey: `${monthStr}:${level}`,
           payload: basePayload(lateWarningMessage(settings.language, basis, n, monthIdx), { tag: `${kind}-${monthStr}-${level}` }),
         });
+        if (sent !== null) newlyWarned.push({ name: emp.fullName, count: n });
+      }
+      // Owner / Admin / HR: one summary notification per check (not one per employee)
+      if (admins.length && newlyWarned.length) {
+        newlyWarned.sort((x, y) => y.count - x.count);
+        const stamp = Date.now();
         for (const a of admins) {
-          if (a.id === emp.id) continue;
-          const name = emp.employeeId ? `${emp.fullName} (${emp.employeeId})` : emp.fullName;
           await sendOnce(prisma, {
             organizationId: org.id,
             userId: a.id,
             kind: `${kind}_ADMIN`,
-            refKey: `${monthStr}:${emp.id}:${level}`,
-            payload: basePayload(adminLateMessage(settings.language, basis, name, n, monthIdx), {
-              tag: `${kind}-ADMIN-${emp.id}-${monthStr}-${level}`,
+            refKey: `${monthStr}:summary:${stamp}`,
+            payload: basePayload(adminLateMessage(settings.language, basis, newlyWarned, monthIdx), {
+              tag: `${kind}-ADMIN-${stamp}`,
               url: "/admin/attendance",
             }),
           });
@@ -378,7 +403,7 @@ async function sendLateWarningsNow(prisma, organizationId) {
   const { threshold, basis } = settings.lateWarning;
   const kind = basis === "EXTREME" ? "LATE_WARNING_EXTREME" : "LATE_WARNING";
   const employees = await prisma.user.findMany({
-    where: { organizationId, status: "ACTIVE", attendanceExempt: false, role: { not: "OWNER" } },
+    where: { organizationId, status: { in: await attendanceStatuses(prisma, organizationId) }, attendanceExempt: false, role: { not: "OWNER" } },
     select: { id: true, fullName: true, employeeId: true },
   });
   const results = [];
@@ -400,7 +425,7 @@ async function sendLateWarningsNow(prisma, organizationId) {
     const devices = existing.length
       ? await sendToUser(prisma, emp.id, payload)
       : await sendOnce(prisma, { organizationId, userId: emp.id, kind, refKey, payload });
-    results.push({ name: emp.fullName, employeeId: emp.employeeId, late: n, devices });
+    results.push({ name: emp.fullName, employeeId: emp.employeeId, late: n, devices: devices || 0 });
   }
   results.sort((a, b) => b.late - a.late);
   return { results, threshold, basis };
