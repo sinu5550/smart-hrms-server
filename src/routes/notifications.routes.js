@@ -12,6 +12,8 @@ const {
   listInbox,
   markInboxRead,
   sendOnce,
+  sendLateWarningsNow,
+  deliverPendingToDevice,
 } = require("../notifications");
 
 function createNotificationsRouter(prisma) {
@@ -69,6 +71,8 @@ function createNotificationsRouter(prisma) {
         userAgent: req.headers["user-agent"],
       });
       res.json({ success: true });
+      // Unread warnings sent before this device allowed push arrive now (in the background)
+      deliverPendingToDevice(prisma, req.user.userId, req.body.subscription);
     } catch (err) {
       next(err);
     }
@@ -104,6 +108,15 @@ function createNotificationsRouter(prisma) {
         });
       }
       res.json({ success: true, devices });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/notifications/late-warnings/send-now (admin): warn everyone already over the limit this month
+  router.post("/late-warnings/send-now", requirePermissions(prisma, "organization.settings"), async (req, res, next) => {
+    try {
+      res.json(await sendLateWarningsNow(prisma, req.user.organizationId));
     } catch (err) {
       next(err);
     }

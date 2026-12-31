@@ -366,6 +366,70 @@ async function runLateWarnings(prisma) {
   }
 }
 
+/**
+ * Admin "Send now": sends the current late warning to every employee who is already over the limit
+ * this month. A warning already in the list is pushed again (no duplicate in the list); a new one is added.
+ */
+async function sendLateWarningsNow(prisma, organizationId) {
+  const settings = await getOrgSettings(prisma, organizationId);
+  const today = bdToday();
+  const monthStr = today.slice(0, 7);
+  const monthIdx = Number(today.slice(5, 7)) - 1;
+  const { threshold, basis } = settings.lateWarning;
+  const kind = basis === "EXTREME" ? "LATE_WARNING_EXTREME" : "LATE_WARNING";
+  const employees = await prisma.user.findMany({
+    where: { organizationId, status: "ACTIVE", attendanceExempt: false, role: { not: "OWNER" } },
+    select: { id: true, fullName: true, employeeId: true },
+  });
+  const results = [];
+  if (!employees.length) return { results, threshold, basis };
+  const counts = await monthLateCounts(prisma, organizationId, employees.map((e) => e.id), monthStr);
+  for (const emp of employees) {
+    const c = counts.get(emp.id);
+    const n = c ? (basis === "EXTREME" ? c.extreme.size : c.late.size) : 0;
+    if (n < threshold) continue;
+    const level = Math.floor(n / threshold) * threshold;
+    const refKey = `${monthStr}:${level}`;
+    const payload = basePayload(lateWarningMessage(settings.language, basis, n, monthIdx), { tag: `${kind}-${monthStr}-${level}` });
+    const existing = await prisma.$queryRawUnsafe(
+      `SELECT 1 FROM "${S}"."notification_log" WHERE user_id = $1::uuid AND kind = $2 AND ref_key = $3`,
+      emp.id,
+      kind,
+      refKey
+    );
+    const devices = existing.length
+      ? await sendToUser(prisma, emp.id, payload)
+      : await sendOnce(prisma, { organizationId, userId: emp.id, kind, refKey, payload });
+    results.push({ name: emp.fullName, employeeId: emp.employeeId, late: n, devices });
+  }
+  results.sort((a, b) => b.late - a.late);
+  return { results, threshold, basis };
+}
+
+/** When a device turns push on, deliver the user's unread notifications of the last 7 days to it. */
+async function deliverPendingToDevice(prisma, userId, subscription) {
+  try {
+    await getVapidKeys(prisma);
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT kind, title, body FROM "${S}"."notification_log"
+       WHERE user_id = $1::uuid AND read_at IS NULL AND kind <> 'TEST' AND created_at > NOW() - INTERVAL '7 days'
+       ORDER BY created_at DESC LIMIT 3`,
+      userId
+    );
+    for (const r of rows) {
+      const payload = basePayload({ title: r.title, body: r.body }, {
+        tag: `pending-${r.kind}-${r.title}`,
+        url: String(r.kind).endsWith("_ADMIN") ? "/admin/attendance" : "/portal/attendance",
+      });
+      await webpush
+        .sendNotification({ endpoint: subscription.endpoint, keys: subscription.keys }, JSON.stringify(payload), { TTL: 24 * 3600, urgency: "high" })
+        .catch(() => {});
+    }
+  } catch (err) {
+    console.warn("Pending notification delivery failed:", err.message);
+  }
+}
+
 let jobTimer = null;
 function startNotificationJobs(prisma, ready) {
   if (jobTimer) return;
@@ -394,6 +458,8 @@ module.exports = {
   testMessage,
   basePayload,
   runLateWarnings,
+  sendLateWarningsNow,
+  deliverPendingToDevice,
   sendOnce,
   listInbox,
   markInboxRead,
