@@ -7,6 +7,7 @@
 
 const webpush = require("web-push");
 const { loadShiftHistory, shiftOn } = require("./shift-history");
+const { publish } = require("./realtime");
 
 const S = "hrms";
 
@@ -161,6 +162,9 @@ async function sendOnce(prisma, { organizationId, userId, kind, refKey, payload 
     payload.body
   );
   if (!inserted) return 0;
+  try {
+    publish(organizationId, "notifications", { users: [userId] });
+  } catch {}
   const devices = await sendToUser(prisma, userId, payload);
   await prisma.$executeRawUnsafe(
     `UPDATE "${S}"."notification_log" SET devices = $4 WHERE user_id = $1::uuid AND kind = $2 AND ref_key = $3`,
@@ -170,6 +174,39 @@ async function sendOnce(prisma, { organizationId, userId, kind, refKey, payload 
     devices
   ).catch(() => {});
   return devices;
+}
+
+// ---------- In-app notification list ----------
+
+async function listInbox(prisma, userId, limit = 30) {
+  const n = Math.max(1, Math.min(100, Number(limit) || 30));
+  const [items, unread] = await Promise.all([
+    prisma.$queryRawUnsafe(
+      `SELECT id, kind, title, body, read_at AS "readAt", created_at AS "createdAt"
+       FROM "${S}"."notification_log" WHERE user_id = $1::uuid ORDER BY created_at DESC LIMIT ${n}`,
+      userId
+    ),
+    prisma.$queryRawUnsafe(
+      `SELECT COUNT(*)::int AS n FROM "${S}"."notification_log" WHERE user_id = $1::uuid AND read_at IS NULL`,
+      userId
+    ),
+  ]);
+  return { items, unread: unread?.[0]?.n || 0 };
+}
+
+async function markInboxRead(prisma, userId, id) {
+  if (id) {
+    await prisma.$executeRawUnsafe(
+      `UPDATE "${S}"."notification_log" SET read_at = CURRENT_TIMESTAMP WHERE id = $1::uuid AND user_id = $2::uuid AND read_at IS NULL`,
+      id,
+      userId
+    );
+  } else {
+    await prisma.$executeRawUnsafe(
+      `UPDATE "${S}"."notification_log" SET read_at = CURRENT_TIMESTAMP WHERE user_id = $1::uuid AND read_at IS NULL`,
+      userId
+    );
+  }
 }
 
 // ---------- Messages ----------
@@ -272,16 +309,7 @@ async function runLateWarnings(prisma) {
     const settings = mergeSettings(org.s);
     if (!settings.enabled || !settings.lateWarning.enabled) continue;
     try {
-      // Only employees who can receive a push (have at least one device)
-      const subUsers = await prisma.$queryRawUnsafe(
-        `SELECT DISTINCT ps.user_id AS id FROM "${S}"."push_subscriptions" ps
-         JOIN "${S}"."users" u ON u.id = ps.user_id
-         WHERE u.organization_id = $1::uuid`,
-        org.id
-      );
       const { threshold, basis, notifyAdmins } = settings.lateWarning;
-      let candidateIds = subUsers.map((r) => r.id);
-      const subscribed = new Set(candidateIds);
 
       const admins = notifyAdmins
         ? await prisma.user.findMany({
@@ -289,8 +317,6 @@ async function runLateWarnings(prisma) {
             select: { id: true },
           })
         : [];
-      // Admin notices are about every employee, so then all active employees are checked
-      if (admins.length) candidateIds = null;
 
       const employees = await prisma.user.findMany({
         where: {
@@ -298,7 +324,6 @@ async function runLateWarnings(prisma) {
           status: "ACTIVE",
           attendanceExempt: false,
           role: { not: "OWNER" },
-          ...(candidateIds ? { id: { in: candidateIds } } : {}),
         },
         select: { id: true, fullName: true, employeeId: true },
       });
@@ -312,8 +337,8 @@ async function runLateWarnings(prisma) {
         if (n < threshold) continue;
         // A new warning every time another "threshold" late days pile up this month: 3, 6, 9 ...
         const level = Math.floor(n / threshold) * threshold;
-        // Employee warning only to employees with a device (so someone who enables notifications later still gets it)
-        if (subscribed.has(emp.id)) await sendOnce(prisma, {
+        // Saved in the employee's in-app notification list; also pushed to their devices (if any)
+        await sendOnce(prisma, {
           organizationId: org.id,
           userId: emp.id,
           kind,
@@ -369,6 +394,9 @@ module.exports = {
   testMessage,
   basePayload,
   runLateWarnings,
+  sendOnce,
+  listInbox,
+  markInboxRead,
   monthLateCounts,
   startNotificationJobs,
 };

@@ -110,10 +110,14 @@ const ADDITIVE_TABLES = [
       "title" TEXT,
       "body" TEXT,
       "devices" INT NOT NULL DEFAULT 0,
+      "read_at" TIMESTAMP(3),
       "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`,
     indexes: [
       `CREATE UNIQUE INDEX IF NOT EXISTS "notification_log_user_kind_ref_key" ON "${SCHEMA}"."notification_log" ("user_id", "kind", "ref_key")`,
+      // In-app notification list: read state (added to tables created before it existed)
+      `ALTER TABLE "${SCHEMA}"."notification_log" ADD COLUMN IF NOT EXISTS "read_at" TIMESTAMP(3)`,
+      `CREATE INDEX IF NOT EXISTS "notification_log_user_created_idx" ON "${SCHEMA}"."notification_log" ("user_id", "created_at")`,
     ],
   },
   {

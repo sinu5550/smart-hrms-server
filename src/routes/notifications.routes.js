@@ -7,9 +7,11 @@ const {
   saveSubscription,
   removeSubscription,
   countDevices,
-  sendToUser,
   testMessage,
   basePayload,
+  listInbox,
+  markInboxRead,
+  sendOnce,
 } = require("../notifications");
 
 function createNotificationsRouter(prisma) {
@@ -31,6 +33,27 @@ function createNotificationsRouter(prisma) {
     try {
       const settings = req.user.organizationId ? await getOrgSettings(prisma, req.user.organizationId) : null;
       res.json({ devices: await countDevices(prisma, req.user.userId), enabled: settings ? settings.enabled : false });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // GET /api/notifications/inbox: my notifications (newest first) + unread count
+  router.get("/inbox", async (req, res, next) => {
+    try {
+      res.json(await listInbox(prisma, req.user.userId, req.query.limit));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/notifications/inbox/read { id? }: mark one (or all) as read
+  router.post("/inbox/read", async (req, res, next) => {
+    try {
+      const id = req.body?.id;
+      if (id && !/^[0-9a-f-]{36}$/i.test(String(id))) return res.status(400).json({ message: "Invalid id." });
+      await markInboxRead(prisma, req.user.userId, id || null);
+      res.json({ success: true });
     } catch (err) {
       next(err);
     }
@@ -66,10 +89,18 @@ function createNotificationsRouter(prisma) {
     try {
       const settings = await getOrgSettings(prisma, req.user.organizationId);
       const lang = req.body?.language === "bn" || req.body?.language === "en" ? req.body.language : settings.language;
-      const devices = await sendToUser(prisma, req.user.userId, basePayload(testMessage(lang), { tag: `test-${Date.now()}` }));
+      const stamp = Date.now();
+      // Also saved in the in-app notification list
+      const devices = await sendOnce(prisma, {
+        organizationId: req.user.organizationId,
+        userId: req.user.userId,
+        kind: "TEST",
+        refKey: String(stamp),
+        payload: basePayload(testMessage(lang), { tag: `test-${stamp}` }),
+      });
       if (!devices) {
         return res.status(400).json({
-          message: "No device with notifications turned on. Open the installed app on your phone and allow notifications first.",
+          message: "Test added to your notification list, but no device has push turned on. Open the installed app on your phone and allow notifications.",
         });
       }
       res.json({ success: true, devices });
