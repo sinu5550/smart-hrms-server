@@ -17,7 +17,7 @@ const DEFAULT_SETTINGS = {
   language: "en", // "en" | "bn"
   lateWarning: {
     enabled: true,
-    threshold: 3, // late days in the current month
+    threshold: 3, // warn at every 3 late days in the current month (3, 6, 9 ...)
     basis: "LATE", // "LATE" (after grace period) | "EXTREME" (extreme delay)
     notifyAdmins: false, // also tell Owner / Admin / HR
   },
@@ -310,13 +310,15 @@ async function runLateWarnings(prisma) {
         const c = counts.get(emp.id);
         const n = c ? (basis === "EXTREME" ? c.extreme.size : c.late.size) : 0;
         if (n < threshold) continue;
+        // A new warning every time another "threshold" late days pile up this month: 3, 6, 9 ...
+        const level = Math.floor(n / threshold) * threshold;
         // Employee warning only to employees with a device (so someone who enables notifications later still gets it)
         if (subscribed.has(emp.id)) await sendOnce(prisma, {
           organizationId: org.id,
           userId: emp.id,
           kind,
-          refKey: monthStr,
-          payload: basePayload(lateWarningMessage(settings.language, basis, n, monthIdx), { tag: `${kind}-${monthStr}` }),
+          refKey: `${monthStr}:${level}`,
+          payload: basePayload(lateWarningMessage(settings.language, basis, n, monthIdx), { tag: `${kind}-${monthStr}-${level}` }),
         });
         for (const a of admins) {
           if (a.id === emp.id) continue;
@@ -325,9 +327,9 @@ async function runLateWarnings(prisma) {
             organizationId: org.id,
             userId: a.id,
             kind: `${kind}_ADMIN`,
-            refKey: `${monthStr}:${emp.id}`,
+            refKey: `${monthStr}:${emp.id}:${level}`,
             payload: basePayload(adminLateMessage(settings.language, basis, name, n, monthIdx), {
-              tag: `${kind}-ADMIN-${emp.id}-${monthStr}`,
+              tag: `${kind}-ADMIN-${emp.id}-${monthStr}-${level}`,
               url: "/admin/attendance",
             }),
           });
