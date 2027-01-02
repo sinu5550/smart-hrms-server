@@ -13,6 +13,7 @@ const {
   markInboxRead,
   sendOnce,
   sendLateWarningsNow,
+  sendSameDayLeaveNow,
   deliverPendingToDevice,
 } = require("../notifications");
 
@@ -117,6 +118,15 @@ function createNotificationsRouter(prisma) {
   router.post("/late-warnings/send-now", requirePermissions(prisma, "organization.settings"), async (req, res, next) => {
     try {
       res.json(await sendLateWarningsNow(prisma, req.user.organizationId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/notifications/same-day-leave/send-now (admin): warn pending same-day leave applications now
+  router.post("/same-day-leave/send-now", requirePermissions(prisma, "organization.settings"), async (req, res, next) => {
+    try {
+      res.json(await sendSameDayLeaveNow(prisma, req.user.organizationId));
     } catch (err) {
       next(err);
     }

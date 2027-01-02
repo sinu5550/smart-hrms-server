@@ -462,6 +462,38 @@ async function runSameDayLeaveWarnings(prisma, onlyLeaveId) {
 }
 
 /**
+ * Admin "Send now" for same-day leave: every PENDING application of the last 30 days that was
+ * submitted on (or after) its first leave day. Already warned = pushed again (no duplicate in the
+ * list); not yet warned = added to the list and pushed. The leave itself is never changed.
+ */
+async function sendSameDayLeaveNow(prisma, organizationId) {
+  const settings = await getOrgSettings(prisma, organizationId);
+  const rows = await prisma.$queryRawUnsafe(
+    `SELECT l.id, l.user_id, l.start_date, l.leave_dates, l.created_at, u.full_name, u.employee_id
+     FROM "${S}"."leave_requests" l JOIN "${S}"."users" u ON u.id = l.user_id
+     WHERE l.organization_id = $1::uuid AND l.status = 'PENDING' AND l.created_at >= NOW() - INTERVAL '30 days'
+     ORDER BY l.created_at DESC`,
+    organizationId
+  );
+  const results = [];
+  for (const row of rows) {
+    const first = firstLeaveDay(row);
+    if (!first || bdDateOf(row.created_at) < first) continue;
+    const payload = basePayload(sameDayLeaveMessage(settings.language, first), { tag: `LEAVE_SAME_DAY-${row.id}`, url: "/portal/leave" });
+    const existing = await prisma.$queryRawUnsafe(
+      `SELECT 1 FROM "${S}"."notification_log" WHERE user_id = $1::uuid AND kind = 'LEAVE_SAME_DAY' AND ref_key = $2`,
+      row.user_id,
+      row.id
+    );
+    const devices = existing.length
+      ? await sendToUser(prisma, row.user_id, payload)
+      : await sendOnce(prisma, { organizationId, userId: row.user_id, kind: "LEAVE_SAME_DAY", refKey: row.id, payload });
+    results.push({ name: row.full_name, employeeId: row.employee_id, date: first, devices: devices || 0 });
+  }
+  return { results };
+}
+
+/**
  * Admin "Send now": sends the current late warning to every employee who is already over the limit
  * this month. A warning already in the list is pushed again (no duplicate in the list); a new one is added.
  */
@@ -559,6 +591,7 @@ module.exports = {
   basePayload,
   runLateWarnings,
   runSameDayLeaveWarnings,
+  sendSameDayLeaveNow,
   sendLateWarningsNow,
   deliverPendingToDevice,
   sendOnce,
