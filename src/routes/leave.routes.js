@@ -2,6 +2,7 @@ const express = require("express");
 const { Prisma } = require("@prisma/client");
 const { authenticateToken, requireRoles } = require("../middleware");
 const { publishOnChange } = require("../realtime");
+const { runSameDayLeaveWarnings } = require("../notifications");
 
 function createLeaveRouter(prisma) {
   const router = express.Router();
@@ -432,6 +433,9 @@ function createLeaveRouter(prisma) {
           },
         },
       });
+
+      // Applied on the leave day itself: warn the employee (notification only, the leave is not changed)
+      runSameDayLeaveWarnings(prisma, created.id).catch((err) => console.warn("Same-day leave warning:", err.message));
 
       return res.status(201).json(created);
     } catch (err) {

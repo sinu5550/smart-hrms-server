@@ -22,12 +22,17 @@ const DEFAULT_SETTINGS = {
     basis: "LATE", // "LATE" (after grace period) | "EXTREME" (extreme delay)
     notifyAdmins: false, // also tell Owner / Admin / HR
   },
+  // Leave applied on the leave day itself (or later), not at least one day before
+  sameDayLeave: {
+    enabled: true,
+  },
 };
 
 function mergeSettings(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
   const lw = r.lateWarning && typeof r.lateWarning === "object" ? r.lateWarning : {};
   const threshold = Number(lw.threshold);
+  const sd = r.sameDayLeave && typeof r.sameDayLeave === "object" ? r.sameDayLeave : {};
   return {
     enabled: typeof r.enabled === "boolean" ? r.enabled : DEFAULT_SETTINGS.enabled,
     language: r.language === "bn" ? "bn" : "en",
@@ -36,6 +41,9 @@ function mergeSettings(raw) {
       threshold: Number.isInteger(threshold) && threshold >= 1 && threshold <= 31 ? threshold : DEFAULT_SETTINGS.lateWarning.threshold,
       basis: lw.basis === "EXTREME" ? "EXTREME" : "LATE",
       notifyAdmins: typeof lw.notifyAdmins === "boolean" ? lw.notifyAdmins : DEFAULT_SETTINGS.lateWarning.notifyAdmins,
+    },
+    sameDayLeave: {
+      enabled: typeof sd.enabled === "boolean" ? sd.enabled : DEFAULT_SETTINGS.sameDayLeave.enabled,
     },
   };
 }
@@ -248,6 +256,20 @@ function adminLateMessage(lang, basis, list, monthIdx) {
   };
 }
 
+function sameDayLeaveMessage(lang, dateStr) {
+  const [, m, d] = dateStr.split("-").map(Number);
+  if (lang === "bn") {
+    return {
+      title: "ছুটির আবেদন: সতর্কবার্তা",
+      body: `আপনি ${bnNum(d)} ${MONTHS_BN[m - 1]} তারিখের ছুটির আবেদন সেই দিনই করেছেন। আগের দিন কেন জানাননি? নিয়ম অনুযায়ী অন্তত এক দিন আগে আবেদন করতে হয়, তাই আপনার আবেদনটি বাতিল হতে পারে।`,
+    };
+  }
+  return {
+    title: "Leave application warning",
+    body: `You applied for leave on ${d} ${MONTHS_EN[m - 1]} on the same day. Why did you not inform us a day earlier? Leave must be applied for at least one day before, so your application may be rejected.`,
+  };
+}
+
 function testMessage(lang) {
   return lang === "bn"
     ? { title: "টেস্ট নোটিফিকেশন", body: "নোটিফিকেশন ঠিকমতো কাজ করছে।" }
@@ -391,6 +413,54 @@ async function runLateWarnings(prisma) {
   }
 }
 
+// ---------- Same-day leave warning ----------
+
+const toDateStr = (v) => (v instanceof Date ? v.toISOString().slice(0, 10) : String(v || "").slice(0, 10));
+const bdDateOf = (d) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka" }).format(new Date(d));
+
+// Earliest leave day of a request (specific dates if chosen, else the start date)
+function firstLeaveDay(row) {
+  const list = Array.isArray(row.leave_dates) ? row.leave_dates.filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x))) : [];
+  return list.length ? list.map(String).sort()[0] : toDateStr(row.start_date);
+}
+
+/**
+ * Warns employees whose leave application was submitted on (or after) the first leave day,
+ * i.e. not at least one day before. Only sends a notification: the leave itself is not changed,
+ * approve / reject stays manual. Each application is warned once (notification_log unique key).
+ */
+async function runSameDayLeaveWarnings(prisma, onlyLeaveId) {
+  const rows = onlyLeaveId
+    ? await prisma.$queryRawUnsafe(
+        `SELECT id, organization_id, user_id, start_date, leave_dates, created_at, status FROM "${S}"."leave_requests" WHERE id = $1::uuid`,
+        onlyLeaveId
+      )
+    : await prisma.$queryRawUnsafe(
+        `SELECT id, organization_id, user_id, start_date, leave_dates, created_at, status FROM "${S}"."leave_requests"
+         WHERE created_at >= NOW() - INTERVAL '36 hours'`
+      );
+  const settingsCache = new Map();
+  for (const row of rows) {
+    try {
+      if (!row.organization_id || row.status === "CANCELLED") continue;
+      const first = firstLeaveDay(row);
+      if (!first || bdDateOf(row.created_at) < first) continue; // applied at least one day before: fine
+      if (!settingsCache.has(row.organization_id)) settingsCache.set(row.organization_id, await getOrgSettings(prisma, row.organization_id));
+      const settings = settingsCache.get(row.organization_id);
+      if (!settings.enabled || !settings.sameDayLeave.enabled) continue;
+      await sendOnce(prisma, {
+        organizationId: row.organization_id,
+        userId: row.user_id,
+        kind: "LEAVE_SAME_DAY",
+        refKey: row.id,
+        payload: basePayload(sameDayLeaveMessage(settings.language, first), { tag: `LEAVE_SAME_DAY-${row.id}`, url: "/portal/leave" }),
+      });
+    } catch (err) {
+      console.warn("Same-day leave warning failed for", row.id, err.message);
+    }
+  }
+}
+
 /**
  * Admin "Send now": sends the current late warning to every employee who is already over the limit
  * this month. A warning already in the list is pushed again (no duplicate in the list); a new one is added.
@@ -465,6 +535,11 @@ function startNotificationJobs(prisma, ready) {
     } catch (err) {
       console.warn("Notification job failed:", err.message);
     }
+    try {
+      await runSameDayLeaveWarnings(prisma);
+    } catch (err) {
+      console.warn("Same-day leave job failed:", err.message);
+    }
   };
   setTimeout(run, 90 * 1000);
   jobTimer = setInterval(run, 15 * 60 * 1000);
@@ -483,6 +558,7 @@ module.exports = {
   testMessage,
   basePayload,
   runLateWarnings,
+  runSameDayLeaveWarnings,
   sendLateWarningsNow,
   deliverPendingToDevice,
   sendOnce,
